@@ -103,3 +103,44 @@ test "spool_permissions" {
     try testing.expectEqual(@as(u32, 0o600), try mode(try std.fmt.allocPrint(a, "{s}/{s}.ndjson", .{ ag.spool, sid })));
     try testing.expectEqual(@as(u32, 0o666), try mode(ag.socketPath()));
 }
+
+fn spawnAgent(a: std.mem.Allocator, sock: []const u8, spool: []const u8) !std.process.Child {
+    const p = try harness.itPaths(a);
+    return std.process.spawn(testing.io, .{ .argv = &.{ p.agent, "--socket", sock, "--spool", spool }, .stderr = .ignore });
+}
+
+test "agent_refuses_second_instance_on_live_socket" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "twice", &.{});
+    defer ag.stop();
+
+    var b = try spawnAgent(a, ag.socketPath(), try std.fmt.allocPrint(a, "{s}-b", .{ag.spool}));
+    const term = try b.wait(testing.io);
+    try testing.expect(term != .exited or term.exited != 0);
+    std.Io.Dir.cwd().deleteTree(testing.io, try std.fmt.allocPrint(a, "{s}-b", .{ag.spool})) catch {};
+
+    const fd = try harness.connectRaw(ag.socketPath());
+    defer _ = c.close(fd);
+    try readOk(fd);
+}
+
+test "agent_refuses_permissive_spool_dir" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try harness.itPaths(a);
+    const spool = try std.fmt.allocPrint(a, "{s}/loose-spool", .{p.dir});
+    const sock = try std.fmt.allocPrint(a, "{s}/loose.sock", .{p.dir});
+    const io = testing.io;
+    try std.Io.Dir.cwd().createDirPath(io, p.dir);
+    std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    try std.Io.Dir.createDirAbsolute(io, spool, @fromBackingInt(@intCast(0o755)));
+    defer std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    try std.Io.Dir.cwd().setFilePermissions(io, spool, @fromBackingInt(@intCast(0o755)), .{});
+    var child = try spawnAgent(a, sock, spool);
+    const term = try child.wait(io);
+    try testing.expect(term != .exited or term.exited != 0);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, sock, .{}));
+}

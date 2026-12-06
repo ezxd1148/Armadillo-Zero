@@ -32,14 +32,34 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     while (rest.len > 0) {
         const n = c.write(fd, rest.ptr, rest.len);
         if (n < 0) {
-            if (std.posix.errno(n) == .INTR) continue;
-            return error.WriteFailed;
+            switch (std.posix.errno(n)) {
+                .INTR => continue,
+                .PIPE => return error.BrokenPipe,
+                else => return error.WriteFailed,
+            }
         }
         rest = rest[@intCast(n)..];
     }
 }
 
+/// Errors if something is listening on `path`; a missing or refusing socket is stale.
+fn refuseIfLive(path: []const u8) !void {
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
+    if (fd < 0) return error.SocketFailed;
+    defer _ = c.close(fd);
+    const rc = c.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
+    // EAGAIN: listener exists with a full backlog.
+    if (rc == 0 or std.posix.errno(rc) == .AGAIN) {
+        log("another agent is listening on {s}", .{path});
+        return error.AlreadyRunning;
+    }
+}
+
 fn listenSocket(path: []const u8) !c_int {
+    try refuseIfLive(path);
     var pb: [std.fs.max_path_bytes:0]u8 = undefined;
     var tb: [std.fs.max_path_bytes:0]u8 = undefined;
     const final = try cstr(&pb, path);
@@ -85,14 +105,24 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
     const file = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
     if (file < 0) return error.SpoolOpenFailed;
     errdefer _ = c.close(file);
-    try writeAll(fd, "ok\n");
+    // (errdefers above only cover failure of append itself)
     try conns.append(gpa, .{ .fd = fd, .file = file, .sess = .init(gpa, sid, cred.uid, cred.pid) });
+    // Registered first: a failed handshake is cleaned up (closing fd and file) in one place.
+    writeAll(fd, "ok\n") catch |e| {
+        closeConn(&conns.items[conns.items.len - 1]);
+        _ = conns.pop();
+        return e;
+    };
 }
 
 fn closeConn(conn: *Conn) void {
     conn.sess.deinit();
     _ = c.close(conn.file);
     _ = c.close(conn.fd);
+}
+
+fn closeWith(conn: *Conn, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) void {
+    conn.sess.close(out, recvNow(tsb), reason) catch |e| log("session {s}: close: {s}", .{ conn.sess.sid, @errorName(e) });
 }
 
 /// Reads and feeds one connection; returns true when it must be dropped.
@@ -104,21 +134,21 @@ fn serve(gpa: std.mem.Allocator, conn: *Conn) bool {
     const n = c.read(conn.fd, &buf, buf.len);
     var drop = false;
     if (n < 0) {
-        switch (std.posix.errno(n)) {
-            .AGAIN, .INTR => return false,
-            else => drop = true,
-        }
-        conn.sess.close(&out.writer, recvNow(&tsb), .disconnect) catch {};
+        const e = std.posix.errno(n);
+        if (e == .AGAIN or e == .INTR) return false;
+        log("session {s}: read: {s}", .{ conn.sess.sid, @tagName(e) });
+        drop = true;
+        closeWith(conn, &out.writer, &tsb, .disconnect);
     } else if (n == 0) {
         drop = true;
-        conn.sess.close(&out.writer, recvNow(&tsb), .disconnect) catch {};
+        closeWith(conn, &out.writer, &tsb, .disconnect);
     } else {
         conn.sess.feed(buf[0..@intCast(n)], &out.writer, recvNow(&tsb)) catch |err| {
             drop = true;
             switch (err) {
                 // Invalid already wrote its `error` envelope; stop feeding and mark the end.
-                error.Invalid => conn.sess.close(&out.writer, recvNow(&tsb), .invalid) catch {},
-                else => log("session {s}: {s}", .{ conn.sess.sid, @errorName(err) }),
+                error.Invalid => closeWith(conn, &out.writer, &tsb, .invalid),
+                else => log("session {s}: feed: {s}", .{ conn.sess.sid, @errorName(err) }),
             }
         };
     }
@@ -135,6 +165,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
     const dir = try cstr(&db, opts.spool_dir);
     const rc = c.mkdir(dir.ptr, 0o700);
     if (rc != 0 and std.posix.errno(rc) != .EXIST) return error.SpoolDirFailed;
+    var stx: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, dir.ptr, 0, .{ .TYPE = true, .MODE = true, .UID = true }, &stx)) != .SUCCESS) return error.SpoolDirFailed;
+    if (stx.mode & linux.S.IFMT != linux.S.IFDIR or stx.uid != c.geteuid() or stx.mode & 0o077 != 0) {
+        log("spool dir {s} must be a directory owned by uid {d} with mode 0700", .{ opts.spool_dir, c.geteuid() });
+        return error.SpoolDirInsecure;
+    }
     const listen_fd = try listenSocket(opts.socket_path);
     var conns: std.ArrayList(Conn) = .empty;
     var pfds: std.ArrayList(c.pollfd) = .empty;
@@ -153,7 +189,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
                 _ = conns.swapRemove(i);
             }
         }
-        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, opts) catch |e| log("accept: {s}", .{@errorName(e)});
+        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, opts) catch |e| if (e != error.BrokenPipe) log("accept: {s}", .{@errorName(e)});
     }
 }
 

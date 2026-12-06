@@ -117,6 +117,8 @@ pub const Agent = struct {
             const bytes = try dir.readFileAlloc(io, f.name, gpa, .limited(64 * 1024 * 1024));
             var lines = std.mem.splitScalar(u8, bytes, '\n');
             while (lines.next()) |l| {
+                // The segment after the last newline is still being written by the agent.
+                if (lines.peek() == null) break;
                 if (l.len == 0) continue;
                 try out.append(gpa, try std.json.parseFromSliceLeaky(std.json.Value, gpa, l, .{}));
             }
