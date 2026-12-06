@@ -70,6 +70,20 @@ if [[ -e "${CONF_FILE}" ]]; then
     CONF_WAS_PRESENT=1
     cp "${CONF_FILE}" "${SNAP}/observer.conf"
 fi
+OBS_WAS_PRESENT=0
+if [[ -e /usr/local/bin/armadillo-observer ]]; then
+    OBS_WAS_PRESENT=1
+    cp /usr/local/bin/armadillo-observer "${SNAP}/armadillo-observer"
+fi
+AGENT_WAS_PRESENT=0
+if [[ -e /usr/local/bin/armadillo-agent ]]; then
+    AGENT_WAS_PRESENT=1
+    cp /usr/local/bin/armadillo-agent "${SNAP}/armadillo-agent"
+fi
+ARMADILLO_WAS_PRESENT=0
+if id armadillo >/dev/null 2>&1; then
+    ARMADILLO_WAS_PRESENT=1
+fi
 UNIT_WAS_PRESENT=0
 if [[ -e "${UNIT_FILE}" ]]; then
     UNIT_WAS_PRESENT=1
@@ -145,10 +159,32 @@ rollback() {
         rm -f "${UNIT_FILE}"
         systemctl daemon-reload || true
     fi
+    # Restore or remove the installed executables.
+    if [[ "${OBS_WAS_PRESENT}" -eq 1 ]]; then
+        cp "${SNAP}/armadillo-observer" /usr/local/bin/armadillo-observer
+    else
+        rm -f /usr/local/bin/armadillo-observer
+    fi
+    if [[ "${AGENT_WAS_PRESENT}" -eq 1 ]]; then
+        cp "${SNAP}/armadillo-agent" /usr/local/bin/armadillo-agent
+    else
+        rm -f /usr/local/bin/armadillo-agent
+    fi
+    # Undo the service account if this run created it.
+    if [[ "${ARMADILLO_WAS_PRESENT}" -eq 0 ]]; then
+        userdel armadillo || true
+    fi
     systemctl reload sshd || true
     exit 1
 }
 trap rollback ERR INT TERM
+
+# Every failure inside the transactional block must route through rollback
+# (an explicit `exit 1` would not fire bash's ERR trap).
+fail() {
+    echo "install: $*" >&2
+    rollback
+}
 
 # 5. System user owning the agent, its socket and its spool.
 if ! id armadillo >/dev/null 2>&1; then
@@ -177,8 +213,7 @@ Match User ${MANAGED_CSV}
     DisableForwarding yes
 EOF
 if ! sshd -t; then
-    echo "install: sshd -t rejected the staged config" >&2
-    exit 1
+    fail "sshd -t rejected the staged config"
 fi
 
 # 9. Warn about internal-sftp: subsystem sessions then bypass the observer.
@@ -200,8 +235,7 @@ for _ in $(seq 1 40); do
     sleep 0.25
 done
 if ! systemctl is-active --quiet armadillo-agent || [[ ! -S "${SOCKET}" ]]; then
-    echo "install: armadillo-agent did not become active with ${SOCKET}" >&2
-    exit 1
+    fail "armadillo-agent did not become active with ${SOCKET}"
 fi
 
 # 11. Auth-affecting changes (still under the rollback trap).
