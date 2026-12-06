@@ -84,6 +84,10 @@ pub const Agent = struct {
             _ = self.child.wait(io) catch {};
         }
         std.Io.Dir.deleteFileAbsolute(io, self.sock) catch {};
+        if (std.fmt.allocPrint(self.gpa, "{s}.lock", .{self.sock})) |lock| {
+            std.Io.Dir.deleteFileAbsolute(io, lock) catch {};
+            self.gpa.free(lock);
+        } else |_| {}
         std.Io.Dir.cwd().deleteTree(io, self.spool) catch {};
         self.gpa.free(self.sock);
         self.gpa.free(self.spool);

@@ -118,13 +118,13 @@ fn closeConn(conn: *Conn) void {
     _ = c.close(conn.fd);
 }
 
-/// Writes the closing envelope; a failure is logged and reported (false), never propagated.
-fn closeWith(sess: *session.Session, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) bool {
-    sess.close(out, recvNow(tsb), reason) catch |e| {
-        log("session {s}: close: {s}", .{ sess.sid, @errorName(e) });
-        return false;
-    };
-    return true;
+fn closeEnvelope(sess: *session.Session, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) !void {
+    try sess.close(out, recvNow(tsb), reason);
+}
+
+/// Writes the closing envelope; a failure is logged, never propagated.
+fn closeWith(sess: *session.Session, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) void {
+    closeEnvelope(sess, out, tsb, reason) catch |e| log("session {s}: close: {s}", .{ sess.sid, @errorName(e) });
 }
 
 /// Reads and feeds one connection; returns true when it must be dropped.
@@ -140,16 +140,16 @@ fn serve(gpa: std.mem.Allocator, conn: *Conn) bool {
         if (e == .AGAIN or e == .INTR) return false;
         log("session {s}: read: {s}", .{ conn.sess.sid, @tagName(e) });
         drop = true;
-        _ = closeWith(&conn.sess, &out.writer, &tsb, .disconnect);
+        closeWith(&conn.sess, &out.writer, &tsb, .disconnect);
     } else if (n == 0) {
         drop = true;
-        _ = closeWith(&conn.sess, &out.writer, &tsb, .disconnect);
+        closeWith(&conn.sess, &out.writer, &tsb, .disconnect);
     } else {
         conn.sess.feed(buf[0..@intCast(n)], &out.writer, recvNow(&tsb)) catch |err| {
             drop = true;
             switch (err) {
                 // Invalid already wrote its `error` envelope; stop feeding and mark the end.
-                error.Invalid => _ = closeWith(&conn.sess, &out.writer, &tsb, .invalid),
+                error.Invalid => closeWith(&conn.sess, &out.writer, &tsb, .invalid),
                 else => log("session {s}: feed: {s}", .{ conn.sess.sid, @errorName(err) }),
             }
         };
@@ -206,9 +206,9 @@ test "close_failure_is_reported_and_next_close_works" {
     var tiny: [8]u8 = undefined;
     var small: std.Io.Writer = .fixed(&tiny);
     var ts: [24]u8 = undefined;
-    try std.testing.expect(!closeWith(&sess, &small, &ts, .disconnect));
+    try std.testing.expectError(error.WriteFailed, closeEnvelope(&sess, &small, &ts, .disconnect));
     var big: [512]u8 = undefined;
     var ok: std.Io.Writer = .fixed(&big);
-    try std.testing.expect(closeWith(&sess, &ok, &ts, .disconnect));
+    try closeEnvelope(&sess, &ok, &ts, .disconnect);
     try std.testing.expect(std.mem.indexOf(u8, ok.buffered(), "abnormal_end") != null);
 }

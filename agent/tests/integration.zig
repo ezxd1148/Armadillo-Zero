@@ -146,6 +146,7 @@ test "agent_simultaneous_starts_leave_exactly_one" {
     const spool = try std.fmt.allocPrint(a, "{s}/race-spool", .{p.dir});
     defer std.Io.Dir.cwd().deleteTree(io, spool) catch {};
     defer std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, std.fmt.allocPrint(a, "{s}.lock", .{sock}) catch sock) catch {};
     var kids: [4]std.process.Child = undefined;
     for (&kids) |*k| k.* = try spawnAgent(a, sock, spool);
     // losers exit quickly; wait until exactly one is left running
