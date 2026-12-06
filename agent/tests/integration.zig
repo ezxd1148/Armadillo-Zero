@@ -594,13 +594,14 @@ test "observer_rc_file_exec_still_recorded" {
     var ob = try harness.Observer.start(testing.allocator, &.{}, env, ws80x24);
     defer ob.deinit();
 
-    try ob.send("echo inside-'sh'\r");
-    try ob.expect("inside-sh", 5000);
+    // $0 is "/bin/sh" only in the exec'd shell; the login bash has "-bash".
+    try ob.send("echo inside-'sh' \"$0\"\r");
+    try ob.expect("inside-sh /bin/sh", 5000);
     try ob.send("exit\r");
     try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
     const lines = try ag.waitEnd(a);
     try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
-    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "inside-sh") != null);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "inside-sh /bin/sh") != null);
 }
 
 test "observer_src_recorded_from_ssh_connection" {
@@ -637,4 +638,23 @@ test "observer_hangup_escalates_to_sigkill" {
     const end = try lastRec(try ag.waitEnd(a));
     try testing.expectEqualStrings("end", end.get("type").?.string);
     try testing.expectEqual(@as(i64, 9), end.get("signal").?.integer);
+}
+
+test "observer_hangup_trap_output_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-huptrap", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    // The shell writes after a delay longer than the drain's quiet period, then exits.
+    try ob.send("trap 'sleep 0.5; echo bye-'\"'\"'trap'\"'\"'; exit' HUP\r");
+    _ = try shellPid(&ob);
+    ob.hangup();
+    _ = try ob.wait(4000);
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "bye-trap") != null);
 }

@@ -81,7 +81,7 @@ fn run(init: std.process.Init) !u8 {
     const child = try pty.spawn(path, &argv, envp.slice.ptr, ws);
 
     const status = relay.run(child.master, child.pid, sock, &out, t0) catch |err| {
-        _ = relay.hangup(child.pid);
+        relay.hangupAndReap(child.pid);
         return err;
     };
     return status.code();

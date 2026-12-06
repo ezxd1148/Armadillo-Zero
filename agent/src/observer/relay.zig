@@ -31,24 +31,21 @@ pub fn signalMask() posix.sigset_t {
     return s;
 }
 
-/// SIGHUP to the shell's process group (the shell forwards it to its jobs), escalated to
-/// SIGKILL after `kill_after_ms`; reaps the shell and returns its real status.
-pub fn hangup(child: posix.pid_t) ExitStatus {
+/// For the caller's error path: SIGHUP to the shell's process group, SIGKILL after
+/// `kill_after_ms`, then reap. Nothing is recorded, so the status is not returned.
+pub fn hangupAndReap(child: posix.pid_t) void {
     _ = c.kill(-child, .HUP);
     const deadline = monoMs() + kill_after_ms;
-    var st: c_int = 0;
     while (true) {
-        const r = c.waitpid(child, &st, c.W.NOHANG);
-        if (r == child) break;
-        if (r < 0 and posix.errno(r) != .INTR) break;
+        const r = c.waitpid(child, null, c.W.NOHANG);
+        if (r == child or (r < 0 and posix.errno(r) != .INTR)) return;
         if (monoMs() >= deadline) {
             _ = c.kill(-child, .KILL);
-            _ = c.waitpid(child, &st, 0);
-            break;
+            _ = c.waitpid(child, null, 0);
+            return;
         }
         _ = c.poll(undefined, 0, 10);
     }
-    return .fromWait(st);
 }
 
 pub fn monoMs() u64 {
@@ -81,6 +78,8 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
     var stdin_open = true;
     var master_open = true;
     var status: ?ExitStatus = null;
+    var hup = false; // outer hangup, SIGHUP or SIGTERM: hang up the shell
+    var kill_at: ?u64 = null; // SIGKILL deadline once the shell has been sent SIGHUP
     var exited_at: u64 = 0;
     var last_read: u64 = 0;
     var buf: [OutBuf.flush_bytes]u8 = undefined;
@@ -89,6 +88,10 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
         var now = monoMs() -| t0_ms;
         // Not reading the master for lack of queue room is backpressure, not quiet.
         if (status != null and !out.hasRoom()) last_read = now;
+        if (status == null) if (kill_at) |k| if (now >= k) {
+            _ = c.kill(-child, .KILL); // it ignored SIGHUP
+            kill_at = now + kill_after_ms; // stays set so SIGHUP is never re-sent
+        };
         if (status != null and (!master_open or now >= last_read + quiet_ms or now >= exited_at + drain_cap_ms)) break;
 
         const want_master = master_open and (out.hasRoom() or pend_len > 0);
@@ -103,6 +106,9 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
         if (status != null) {
             const q: i64 = @intCast((last_read + quiet_ms) -| now);
             timeout = if (timeout < 0) q else @min(timeout, q);
+        } else if (kill_at) |k| {
+            const q: i64 = @intCast(k -| now);
+            timeout = if (timeout < 0) q else @min(timeout, q);
         }
         if (c.poll(&fds, fds.len, @intCast(timeout)) < 0) {
             if (posix.errno(-1) == .INTR) continue;
@@ -112,7 +118,6 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
 
         if (fds[3].revents != 0) {
             var si: linux.signalfd_siginfo = undefined;
-            var hup = false;
             while (c.read(sfd, @ptrCast(&si), @sizeOf(linux.signalfd_siginfo)) > 0) {
                 if (si.signo == @backingInt(posix.SIG.WINCH)) if (pty.getWinsize(0)) |ws| {
                     pty.setWinsize(master, ws);
@@ -120,18 +125,14 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
                 };
                 if (si.signo == @backingInt(posix.SIG.HUP) or si.signo == @backingInt(posix.SIG.TERM)) hup = true;
             }
-            if (hup and status == null) {
-                status = hangup(child);
-                exited_at = now;
-                last_read = now;
-            }
             if (status == null) {
                 var st: c_int = 0;
-                if (c.waitpid(child, &st, c.W.NOHANG) == child) {
+                const r = c.waitpid(child, &st, c.W.NOHANG);
+                if (r == child) {
                     status = .fromWait(st);
                     exited_at = now;
                     last_read = now;
-                }
+                } else if (r < 0 and posix.errno(r) != .INTR) return error.WaitFailed;
             }
         }
 
@@ -142,11 +143,7 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
                 pend_len = @intCast(n);
             } else if (n == 0 or posix.errno(n) != .INTR and posix.errno(n) != .AGAIN) {
                 stdin_open = false; // outer terminal hung up (EOF/EIO)
-                if (status == null) {
-                    status = hangup(child);
-                    exited_at = now;
-                    last_read = now;
-                }
+                hup = true;
             }
         }
 
@@ -181,6 +178,12 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
                 if (status == null) return error.RecorderDisconnected;
                 break;
             }
+        }
+
+        // Non-blocking: the loop keeps draining the master until SIGCHLD reports the exit.
+        if (hup and status == null and kill_at == null) {
+            _ = c.kill(-child, .HUP);
+            kill_at = now + kill_after_ms;
         }
 
         try out.tick(now);
