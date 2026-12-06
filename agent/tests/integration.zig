@@ -201,12 +201,18 @@ test "agent_survives_per_connection_failure" {
     const io = testing.io;
     var ag = try harness.Agent.start(testing.allocator, "survive", &.{});
     defer ag.stop();
-    const perm = std.Io.Dir.cwd();
+    const cwd = std.Io.Dir.cwd();
 
-    // Spool unwritable: the connection cannot be recorded, so it gets no `ok`.
-    try perm.setFilePermissions(io, ag.spool, @fromBackingInt(@intCast(0o500)), .{});
+    // Spool path temporarily a regular file: opening `<spool>/<sid>.ndjson` fails with ENOTDIR
+    // even for root/CAP_DAC_OVERRIDE (a chmod would be bypassed), so the connection gets no `ok`.
+    const moved = try std.fmt.allocPrint(a, "{s}.moved", .{ag.spool});
+    try std.Io.Dir.renameAbsolute(ag.spool, moved, io);
     {
-        defer perm.setFilePermissions(io, ag.spool, @fromBackingInt(@intCast(0o700)), .{}) catch {};
+        defer {
+            std.Io.Dir.deleteFileAbsolute(io, ag.spool) catch {};
+            std.Io.Dir.renameAbsolute(moved, ag.spool, io) catch {};
+        }
+        try cwd.writeFile(io, .{ .sub_path = ag.spool, .data = "" });
         const bad = try harness.connectRaw(ag.socketPath());
         defer _ = c.close(bad);
         var b: [3]u8 = undefined;

@@ -19,8 +19,12 @@ const Conn = struct {
     sess: session.Session,
 };
 
+/// Tests point this at a buffer to observe log lines; null means stderr.
+var log_sink: ?*std.Io.Writer = null;
+
 fn log(comptime fmt: []const u8, args: anytype) void {
-    std.debug.print("armadillo-agent: " ++ fmt ++ "\n", args);
+    const line = "armadillo-agent: " ++ fmt ++ "\n";
+    if (log_sink) |w| w.print(line, args) catch {} else std.debug.print(line, args);
 }
 
 fn cstr(buf: *[std.fs.max_path_bytes:0]u8, s: []const u8) ![:0]const u8 {
@@ -211,4 +215,22 @@ test "close_failure_is_reported_and_next_close_works" {
     var ok: std.Io.Writer = .fixed(&big);
     try closeEnvelope(&sess, &ok, &ts, .disconnect);
     try std.testing.expect(std.mem.indexOf(u8, ok.buffered(), "abnormal_end") != null);
+}
+
+test "closeWith_logs_failure_and_keeps_serving" {
+    var sess: session.Session = .init(std.testing.allocator, "0123456789abcdef0123456789abcdef".*, 1, 2);
+    defer sess.deinit();
+    var logbuf: [256]u8 = undefined;
+    var logw: std.Io.Writer = .fixed(&logbuf);
+    log_sink = &logw;
+    defer log_sink = null;
+    var ts: [24]u8 = undefined;
+    var bad = std.Io.Writer.failing;
+    closeWith(&sess, &bad, &ts, .disconnect); // must return, not propagate
+    try std.testing.expectEqualStrings("armadillo-agent: session 0123456789abcdef0123456789abcdef: close: WriteFailed\n", logw.buffered());
+    var big: [512]u8 = undefined;
+    var ok: std.Io.Writer = .fixed(&big);
+    closeWith(&sess, &ok, &ts, .disconnect);
+    try std.testing.expect(std.mem.indexOf(u8, ok.buffered(), "abnormal_end") != null);
+    try std.testing.expectEqualStrings("armadillo-agent: session 0123456789abcdef0123456789abcdef: close: WriteFailed\n", logw.buffered()); // no new log line
 }
