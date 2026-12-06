@@ -18,8 +18,11 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(observer);
     b.installArtifact(agent);
 
+    const root = b.root.joinString(b.allocator, "") catch @panic("OOM");
+    const abs_root = std.fs.path.resolve(b.allocator, &.{ std.process.currentPathAlloc(b.graph.io, b.allocator) catch @panic("cwd"), root }) catch @panic("OOM");
+    const it_dir = b.pathJoin(&.{ abs_root, ".it" });
     // Integration observer reads its config from <agent dir>/.it/observer.conf.
-    const observer_it = addExe(b, "observer-it", "src/observer/main.zig", target, optimize, record, .{ .lazy = b.path(".it/observer.conf") });
+    const observer_it = addExe(b, "observer-it", "src/observer/main.zig", target, optimize, record, .{ .path = b.pathJoin(&.{ it_dir, "observer.conf" }) });
     const install_it = b.addInstallArtifact(observer_it, .{});
 
     const test_step = b.step("test", "Run unit and integration tests");
@@ -43,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const it_opts = b.addOptions();
     it_opts.addOptionPathUntracked("it_observer", b.graph.path(.install_bin, "observer-it"));
     it_opts.addOptionPathUntracked("it_agent", b.graph.path(.install_bin, "armadillo-agent"));
-    it_opts.addOptionPathUntracked("it_dir", b.path(".it"));
+    it_opts.addOption([]const u8, "it_dir", it_dir);
     const it = b.addTest(.{
         .name = "integration",
         .filters = filters,
@@ -62,14 +65,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_it.step);
 }
 
-const Config = union(enum) { path: []const u8, lazy: std.Build.LazyPath };
+const Config = struct { path: []const u8 };
 
 fn configOptions(b: *std.Build, c: Config) *std.Build.Step.Options {
     const o = b.addOptions();
-    switch (c) {
-        .path => |p| o.addOption([]const u8, "config_path", p),
-        .lazy => |l| o.addOptionPathUntracked("config_path", l),
-    }
+    o.addOption([]const u8, "config_path", c.path);
     return o;
 }
 
