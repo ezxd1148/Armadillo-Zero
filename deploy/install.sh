@@ -139,26 +139,6 @@ rollback() {
     else
         rm -f "${CONF_FILE}"
     fi
-    if [[ "${UNIT_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/armadillo-agent.service" "${UNIT_FILE}"
-        systemctl daemon-reload || true
-        # Never disable/stop an agent that was already enabled/active before
-        # this run — restore exactly the previous service state.
-        if [[ "${UNIT_WAS_ENABLED}" -eq 1 ]]; then
-            systemctl enable --quiet armadillo-agent || true
-        else
-            systemctl disable --quiet armadillo-agent || true
-        fi
-        if [[ "${UNIT_WAS_ACTIVE}" -eq 1 ]]; then
-            systemctl start armadillo-agent || true
-        else
-            systemctl stop armadillo-agent || true
-        fi
-    else
-        systemctl disable --quiet --now armadillo-agent || true
-        rm -f "${UNIT_FILE}"
-        systemctl daemon-reload || true
-    fi
     # Restore or remove the installed executables.
     if [[ "${OBS_WAS_PRESENT}" -eq 1 ]]; then
         cp "${SNAP}/armadillo-observer" /usr/local/bin/armadillo-observer
@@ -169,6 +149,29 @@ rollback() {
         cp "${SNAP}/armadillo-agent" /usr/local/bin/armadillo-agent
     else
         rm -f /usr/local/bin/armadillo-agent
+    fi
+    # Unit file last among the files, then reload, then service state: the
+    # service only (re)starts once every artifact is back in place.
+    if [[ "${UNIT_WAS_PRESENT}" -eq 1 ]]; then
+        cp "${SNAP}/armadillo-agent.service" "${UNIT_FILE}"
+    else
+        systemctl disable --quiet --now armadillo-agent || true
+        rm -f "${UNIT_FILE}"
+    fi
+    systemctl daemon-reload || true
+    if [[ "${UNIT_WAS_PRESENT}" -eq 1 ]]; then
+        # Never disable/stop an agent that was already enabled/active before
+        # this run — restore exactly the previous service state.
+        if [[ "${UNIT_WAS_ENABLED}" -eq 1 ]]; then
+            systemctl enable --quiet armadillo-agent || true
+        else
+            systemctl disable --quiet armadillo-agent || true
+        fi
+        if [[ "${UNIT_WAS_ACTIVE}" -eq 1 ]]; then
+            systemctl restart armadillo-agent || true  # restart: may be running the new binary
+        else
+            systemctl stop armadillo-agent || true
+        fi
     fi
     # Undo the service account if this run created it.
     if [[ "${ARMADILLO_WAS_PRESENT}" -eq 0 ]]; then
