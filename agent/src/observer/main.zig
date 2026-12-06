@@ -71,6 +71,11 @@ fn run(init: std.process.Init) !u8 {
         .cols = if (ws) |w| w.col else 80,
         .rows = if (ws) |w| w.row else 24,
     });
+    // Nothing runs unless the recorder has its `start`.
+    if (!relay.flush(sock, &out)) {
+        _ = c.write(2, refused, refused.len);
+        return 1;
+    }
 
     try init.environ_map.put("SHELL", cfg.shell);
     const envp = try init.environ_map.createPosixBlock(arena, .{});
@@ -90,7 +95,6 @@ fn run(init: std.process.Init) !u8 {
 
     // File transfers are passed through unrecorded: only `start` and `end` are sent.
     const transfer = if (cmd) |s| meta.isFileTransfer(s) else false;
-    if (transfer) relay.flush(sock, &out);
     const child = try spawnPiped(path, argv, envp.slice.ptr);
     const status = relay.runPiped(child.pid, child.stdin, child.stdout, child.stderr, sock, if (transfer) null else &out, t0) catch |err| {
         relay.hangupAndReap(child.pid);
@@ -98,7 +102,7 @@ fn run(init: std.process.Init) !u8 {
     };
     if (transfer) {
         try out.addEnd(status.exit, status.signal, relay.monoMs() -| t0);
-        relay.flush(sock, &out);
+        _ = relay.flush(sock, &out);
     }
     return status.code();
 }
@@ -111,7 +115,8 @@ fn spawnPiped(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:
     const pid = c.fork();
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
-        _ = c.setsid();
+        // Hangup and cleanup signal `-pid`; without our own process group they could miss us.
+        if (c.setsid() < 0) c._exit(127);
         const empty = posix.sigemptyset();
         posix.sigprocmask(c.SIG.SETMASK, &empty, null);
         if (c.dup2(p[0][0], 0) < 0 or c.dup2(p[1][1], 1) < 0 or c.dup2(p[2][1], 2) < 0) c._exit(127);

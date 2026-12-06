@@ -703,7 +703,10 @@ test "observer_command_with_tty_recorded" {
     try testing.expect(start.get("tty").?.bool);
     try testing.expectEqualStrings("echo tty-cmd", start.get("cmd").?.string);
     try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "tty-cmd") != null);
-    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+    const end = try lastRec(lines);
+    try testing.expectEqualStrings("end", end.get("type").?.string);
+    try testing.expectEqual(@as(i64, 0), end.get("exit").?.integer);
+    try testing.expect(end.get("signal").? == .null);
 }
 
 test "observer_file_transfer_not_recorded" {
@@ -713,11 +716,7 @@ test "observer_file_transfer_not_recorded" {
     var ag = try harness.Agent.start(testing.allocator, "obs-sftp", &.{});
     defer ag.stop();
     try harness.writeConfig(ag.socketPath(), "/bin/bash");
-    const p = try harness.itPaths(a);
-    const bin = try std.fmt.allocPrint(a, "{s}/bin", .{p.dir});
-    try std.Io.Dir.cwd().createDirPath(testing.io, bin);
-    const server = try std.fmt.allocPrint(a, "{s}/sftp-server", .{bin});
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = server, .data = "#!/bin/sh\nprintf SECRETFILE\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    const server = try writeScript(a, "bin/sftp-server", "#!/bin/sh\nprintf SECRETFILE\n");
 
     const r = try harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{}), "");
     try testing.expectEqual(@as(u8, 0), r.code);
@@ -731,6 +730,61 @@ test "observer_file_transfer_not_recorded" {
     var b64: [std.base64.standard.Encoder.calcSize("SECRETFILE".len)]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, raw, "SECRETFILE") == null);
     try testing.expect(std.mem.indexOf(u8, raw, std.base64.standard.Encoder.encode(&b64, "SECRETFILE")) == null);
+}
+
+/// Writes an executable `<it_dir>/<rel>`; returns its absolute path.
+fn writeScript(a: std.mem.Allocator, rel: []const u8, body: []const u8) ![]const u8 {
+    const p = try harness.itPaths(a);
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ p.dir, rel });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = body, .flags = .{ .permissions = .fromMode(0o755) } });
+    return path;
+}
+
+/// Accepts one connection, shuts down its read side (every later send by the observer fails
+/// with EPIPE), then sends `ok\n`: the handshake succeeds but no record can be delivered.
+fn acceptDeaf(lfd: c_int, conn: *c_int) void {
+    conn.* = c.accept(lfd, null, null);
+    if (conn.* < 0) return;
+    _ = c.shutdown(conn.*, c.SHUT.RD);
+    _ = c.write(conn.*, "ok\n", 3);
+}
+
+test "observer_refuses_transfer_when_start_undeliverable" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(io, p.dir);
+    const sock = try std.fmt.allocPrint(a, "{s}/deaf.sock", .{p.dir});
+    std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    const marker = try std.fmt.allocPrint(a, "{s}/deaf-ran", .{p.dir});
+    std.Io.Dir.deleteFileAbsolute(io, marker) catch {};
+    const server = try writeScript(a, "deaf/sftp-server", try std.fmt.allocPrint(a, "#!/bin/sh\ntouch {s}\nprintf SECRETFILE\n", .{marker}));
+
+    var addr: std.os.linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..sock.len], sock);
+    const lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+    try testing.expect(lfd >= 0);
+    defer _ = c.close(lfd);
+    try testing.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un)));
+    try testing.expectEqual(@as(c_int, 0), c.listen(lfd, 1));
+    var conn: c_int = -1;
+    const th = try std.Thread.spawn(.{}, acceptDeaf, .{ lfd, &conn });
+    defer if (conn >= 0) {
+        _ = c.close(conn);
+    };
+
+    try harness.writeConfig(sock, "/bin/bash");
+    const r = harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{}), "");
+    th.join();
+    const res = try r;
+    try testing.expectEqual(@as(u8, 1), res.code);
+    try testing.expect(std.mem.indexOf(u8, res.stderr, "Armadillo Zero recorder unavailable; login refused") != null);
+    try testing.expectEqualStrings("", res.stdout);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, marker, .{}));
 }
 
 test "observer_non_tty_login_recorded" {

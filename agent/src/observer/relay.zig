@@ -230,25 +230,27 @@ fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u6
     const st = status.?;
     if (out) |o| {
         try o.addEnd(st.exit, st.signal, monoMs() -| t0_ms);
-        flush(sock, o);
+        _ = flush(sock, o);
     }
     return st;
 }
 
 /// Sends the queue, waiting at most `flush_cap_ms`; gives up on any socket error.
-pub fn flush(sock: posix.fd_t, out: *OutBuf) void {
+/// True if everything queued was sent.
+pub fn flush(sock: posix.fd_t, out: *OutBuf) bool {
     const deadline = monoMs() + flush_cap_ms;
     while (out.queued().len > 0) {
         const now = monoMs();
-        if (now >= deadline) return;
+        if (now >= deadline) return false;
         var pfd = [1]c.pollfd{.{ .fd = sock, .events = c.POLL.OUT, .revents = 0 }};
         if (c.poll(&pfd, 1, @intCast(deadline - now)) <= 0) continue;
         const q = out.queued();
         const n = c.send(sock, q.ptr, q.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
         if (n > 0) {
             out.consume(@intCast(n));
-        } else if (posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) return;
+        } else if (posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) return false;
     }
+    return true;
 }
 
 /// Best effort: the user's terminal going away must not stop the recording.
