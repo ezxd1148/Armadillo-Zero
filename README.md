@@ -22,7 +22,7 @@ agent that validates and spools it as structured NDJSON. Zero as in
 Build (Zig 0.17.1), then run the installer as root on a real machine:
 
 ```sh
-cd agent && zig build -Doptimize=ReleaseSafe
+(cd agent && zig build -Doptimize=ReleaseSafe)
 sudo ./deploy/install.sh <user>...
 ```
 

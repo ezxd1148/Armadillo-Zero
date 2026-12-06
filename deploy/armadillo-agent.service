@@ -1,6 +1,5 @@
 [Unit]
 Description=Armadillo Zero agent: validates observer records and writes the session spool
-Documentation=file:///usr/share/doc/armadillo-zero/README.md
 After=network.target
 
 [Service]

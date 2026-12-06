@@ -13,23 +13,19 @@ expected result, and an empty **Result** column to fill in during the run.
 | # | Command | Expected result | Result |
 |---|---------|-----------------|--------|
 | 1 | `ssh clinic@vm` (interactive login) | Session works normally (prompt, commands, exit code). A new `/var/lib/armadillo/sessions/<sid>.ndjson` appears on the VM and contains the session: a `start` record, `out` records, an `end` record with the observed exit code. | |
-| 2 | In the session: `sudo -k; sudo true`, typing the synthetic password `s3cret-canary` at the hidden prompt | `sudo true` succeeds (password correct), and the password is absent from the spool: `grep -r s3cret-canary /var/lib/armadillo/sessions/` finds nothing, and the base64-decoded output of every `out` record contains no match either (see decode command below). | |
+| 2a | In the session: `sudo -k; sudo true`, typing the synthetic password `s3cret-canary` at the hidden prompt | `sudo true` succeeds (password correct). | |
+| 2b | On the VM: raw spool scan `grep -r s3cret-canary /var/lib/armadillo/sessions/` | No match — the password never appears verbatim in the spool. | |
+| 2c | On the VM: decode every `out` record's payload independently, errors visible: <br>`jq -r 'select(.rec.type == "out") \| .rec.data' /var/lib/armadillo/sessions/*.ndjson \| while read -r data; do printf '%s' "$data" \| base64 -d; done > /tmp/decoded-out.txt` | No error output (every record decodes cleanly), and `grep -a s3cret-canary /tmp/decoded-out.txt` finds nothing — the password is absent from all recorded terminal output. | |
+| 2d | Negative control — prove the check detects a canary: <br>`cp /var/lib/armadillo/sessions/<sid>.ndjson /tmp/fake.ndjson`<br>`printf '%s\n' "{\"sid\":\"test\",\"uid\":0,\"pid\":0,\"recv\":\"x\",\"rec\":{\"v\":1,\"type\":\"out\",\"seq\":99,\"t\":0,\"data\":\"$(printf s3cret-canary \| base64)\"}}" >> /tmp/fake.ndjson`<br>`jq -r 'select(.rec.type == "out") \| .rec.data' /tmp/fake.ndjson \| while read -r data; do printf '%s' "$data" \| base64 -d; done \| grep -a s3cret-canary` | The planted canary **is** found (prints `s3cret-canary`) — confirming the detection pipeline would catch a recorded password rather than silently passing. | |
 | 3 | `ssh clinic@vm 'cat /etc/hostname'` | Prints the hostname. Its spool file's `start` record has `"tty":false` and the output is recorded in `out` records. | |
-| 4 | `echo 'exec /bin/sh' >> ~/.bashrc; echo 'exec /bin/sh' >> ~/.bash_profile; echo 'exec /bin/sh' >> ~/.zshenv`, then `ssh clinic@vm` | Reconnect still works and is still recorded: a fresh spool file appears with `start`/`out`/`end` despite the shell being replaced by `exec /bin/sh`. (Revert the dotfiles afterwards.) | |
+| 4 | **On the VM, as `clinic`** (via `ssh clinic@vm`):<br>`echo 'exec /bin/sh' >> ~/.bashrc`<br>`echo 'exec /bin/sh' >> ~/.bash_profile`<br>`echo 'exec /bin/sh' >> ~/.zshenv`<br>then disconnect and `ssh clinic@vm` again | Reconnect still works and is still recorded: a fresh spool file appears with `start`/`out`/`end` despite the shell being replaced by `exec /bin/sh`. Restore **on the VM, as `clinic`**: `sed -i '/^exec \/bin\/sh$/d' ~/.bashrc ~/.bash_profile ~/.zshenv` | |
 | 5 | As `clinic` in a session: `chsh -s /bin/bash` | Denied (e.g. `chsh: permission denied` / PAM failure) because the installer ran `chmod u-s /usr/bin/chsh`. The login shell stays `/usr/local/bin/armadillo-observer`. | |
-| 6 | `ssh -L 9000:localhost:22 clinic@vm` | Forwarding refused (DisableForwarding): the client reports `channel: administratively prohibited` / forwarding setup fails; the session itself still opens. | |
+| 6 | `ssh -fN -L 9000:localhost:22 clinic@vm` (tunnel open), then from the same client machine: `ssh -p 9000 localhost` (any client connecting to the local listener forces the remote forward attempt) | Tunnel setup may succeed, but the forwarded connection is refused: the client sees `channel: open failed: administratively prohibited: forwarding disabled` / connection closed — proving `DisableForwarding yes` actually blocks use of the tunnel. | |
 | 7 | `sftp clinic@vm`, put and get a file | File transfer works. Its spool file contains only `start` and `end` records (file-transfer pass-through; no `out` payloads). | |
 | 8a | `systemctl stop armadillo-agent`, then `ssh clinic@vm` | Login refused with exactly: `Armadillo Zero recorder unavailable; login refused` (exit non-zero). | |
-| 8b | On the VM console (not SSH): log in as `clinic` | Console login succeeds and prints: `WARNING: Armadillo Zero recorder unavailable; this session is NOT recorded`. | |
-| 8c | `systemctl start armadillo-agent`, then inspect the spool file of the console session from 8b | The interrupted session's file ends with an agent event `{"agent":{"type":"abnormal_end","reason":"agent_restart"}}` (one JSON object per line). | |
+| 8b | On the VM console (not SSH), with the agent still stopped: log in as `clinic` | Console login succeeds and prints: `WARNING: Armadillo Zero recorder unavailable; this session is NOT recorded`. | |
+| 8c | Start a **recorded** SSH session first: `ssh clinic@vm` (leave it open). From a second console on the VM: `systemctl stop armadillo-agent` (the open session is interrupted). Then `systemctl start armadillo-agent` and inspect that session's spool file: `tail -n 2 /var/lib/armadillo/sessions/<that sid>.ndjson` | The interrupted session's file ends with an agent event `{"agent":{"type":"abnormal_end","reason":"agent_restart"}}` (one JSON object per line). | |
 | 9 | `ausearch -m avc -ts recent` (Fedora/SELinux VMs) | No AVC denials involving `armadillo-observer` or `armadillo-agent`. | |
 
-Decode helper used by item 2 (base64-decode every `out` record's `data` field,
-requires `jq`):
-
-```sh
-jq -r 'select(.type=="out") | .data' /var/lib/armadillo/sessions/*.ndjson \
-  | base64 -d 2>/dev/null | grep -a s3cret-canary
-```
-
-Empty output = pass (password never echoed into the spool).
+Empty `grep` output in 2b/2c = pass (password never echoed into the spool);
+a match in 2d = pass (the detection pipeline demonstrably works).
