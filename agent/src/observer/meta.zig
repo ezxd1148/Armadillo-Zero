@@ -36,7 +36,7 @@ pub fn srcFromSshConnection(buf: []u8, env: ?[]const u8) ?[]const u8 {
 /// True for commands that transfer files: `sftp-server`, or `scp` with `-t`
 /// (to) or `-f` (from). Matches on the first word's basename and whole flag words.
 pub fn isFileTransfer(cmd: []const u8) bool {
-    var it = std.mem.tokenizeScalar(u8, cmd, ' ');
+    var it = std.mem.tokenizeAny(u8, cmd, " \t\n");
     const first = it.next() orelse return false;
     const base = std.fs.path.basename(first);
     if (std.mem.eql(u8, base, "sftp-server")) return true;
@@ -128,4 +128,10 @@ test "meta: isFileTransfer other commands" {
     try testing.expect(!isFileTransfer("ls"));
     try testing.expect(!isFileTransfer("scp"));
     try testing.expect(!isFileTransfer("ssh -t host"));
+}
+
+test "meta: is_file_transfer_tab_separated" {
+    try testing.expect(isFileTransfer("scp\t-t /tmp"));
+    try testing.expect(isFileTransfer("/usr/libexec/openssh/sftp-server\t-e"));
+    try testing.expect(!isFileTransfer("scp\tfoo"));
 }
