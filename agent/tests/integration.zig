@@ -148,6 +148,11 @@ test "agent_simultaneous_starts_leave_exactly_one" {
     defer std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
     defer std.Io.Dir.deleteFileAbsolute(io, std.fmt.allocPrint(a, "{s}.lock", .{sock}) catch sock) catch {};
     var kids: [4]std.process.Child = undefined;
+    for (&kids) |*k| k.* = .{ .id = null, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+    defer for (&kids) |*k| if (k.id) |pid| {
+        _ = c.kill(pid, @fromBackingInt(@intCast(15)));
+        _ = c.waitpid(pid, null, 0);
+    };
     for (&kids) |*k| k.* = try spawnAgent(a, sock, spool);
     // losers exit quickly; wait until exactly one is left running
     var alive: usize = 0;
@@ -187,4 +192,38 @@ test "agent_refuses_permissive_spool_dir" {
     const term = try child.wait(io);
     try testing.expect(term != .exited or term.exited != 0);
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, sock, .{}));
+}
+
+test "agent_survives_per_connection_failure" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var ag = try harness.Agent.start(testing.allocator, "survive", &.{});
+    defer ag.stop();
+    const perm = std.Io.Dir.cwd();
+
+    // Spool unwritable: the connection cannot be recorded, so it gets no `ok`.
+    try perm.setFilePermissions(io, ag.spool, @fromBackingInt(@intCast(0o500)), .{});
+    {
+        defer perm.setFilePermissions(io, ag.spool, @fromBackingInt(@intCast(0o700)), .{}) catch {};
+        const bad = try harness.connectRaw(ag.socketPath());
+        defer _ = c.close(bad);
+        var b: [3]u8 = undefined;
+        try testing.expect(c.read(bad, &b, 3) <= 0);
+        var waited: usize = 0;
+        while (waited < 300) : (waited += 1) {
+            const txt = try ag.stderrText(a);
+            if (std.mem.indexOf(u8, txt, "SpoolOpenFailed") != null) break;
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        } else return error.ErrorNotLogged;
+    }
+
+    // Fixed: the same agent serves and records a new connection.
+    const fd = try harness.connectRaw(ag.socketPath());
+    try readOk(fd);
+    try sendAll(fd, start_line);
+    _ = c.close(fd);
+    const lines = try ag.waitLines(a, 2);
+    try testing.expectEqual(@as(usize, 2), lines.len);
 }

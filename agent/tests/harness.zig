@@ -36,6 +36,7 @@ pub const Agent = struct {
     child: std.process.Child,
     sock: []u8,
     spool: []u8,
+    err_path: []u8,
 
     /// Never deletes an existing spool dir (a restarted agent reuses it); only `stop` cleans up.
     pub fn start(gpa: Allocator, name: []const u8, extra_args: []const []const u8) !Agent {
@@ -47,12 +48,16 @@ pub const Agent = struct {
         errdefer gpa.free(sock);
         const spool = try std.fmt.allocPrint(gpa, "{s}/{s}-spool", .{ p.dir, name });
         errdefer gpa.free(spool);
+        const err_path = try std.fmt.allocPrint(gpa, "{s}/{s}.stderr", .{ p.dir, name });
+        errdefer gpa.free(err_path);
+        const err_file = try std.Io.Dir.createFileAbsolute(io, err_path, .{});
+        defer err_file.close(io);
         std.Io.Dir.deleteFileAbsolute(io, sock) catch {}; // stale socket from a crashed run
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
         try argv.appendSlice(gpa, &.{ p.agent, "--socket", sock, "--spool", spool });
         try argv.appendSlice(gpa, extra_args);
-        var child = try std.process.spawn(io, .{ .argv = argv.items });
+        var child = try std.process.spawn(io, .{ .argv = argv.items, .stderr = .{ .file = err_file } });
         errdefer child.kill(io);
         var waited: i64 = 0;
         while (true) {
@@ -64,7 +69,7 @@ pub const Agent = struct {
             };
             break;
         }
-        return .{ .gpa = gpa, .child = child, .sock = sock, .spool = spool };
+        return .{ .gpa = gpa, .child = child, .sock = sock, .spool = spool, .err_path = err_path };
     }
 
     pub fn socketPath(self: *const Agent) []const u8 {
@@ -89,8 +94,15 @@ pub const Agent = struct {
             self.gpa.free(lock);
         } else |_| {}
         std.Io.Dir.cwd().deleteTree(io, self.spool) catch {};
+        std.Io.Dir.deleteFileAbsolute(io, self.err_path) catch {};
         self.gpa.free(self.sock);
         self.gpa.free(self.spool);
+        self.gpa.free(self.err_path);
+    }
+
+    /// Everything the agent has written to stderr so far; caller frees.
+    pub fn stderrText(self: *Agent, gpa: Allocator) ![]u8 {
+        return std.Io.Dir.cwd().readFileAlloc(std.testing.io, self.err_path, gpa, .limited(1 << 20));
     }
 
     /// Every envelope of every spool file, files ordered by mtime (then name). Allocates only
