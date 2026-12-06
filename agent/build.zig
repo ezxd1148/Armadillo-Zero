@@ -19,7 +19,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(agent);
 
     const root = b.root.joinString(b.allocator, "") catch @panic("OOM");
-    const abs_root = std.fs.path.resolve(b.allocator, &.{ std.process.currentPathAlloc(b.graph.io, b.allocator) catch @panic("cwd"), root }) catch @panic("OOM");
+    const build_cwd = std.process.currentPathAlloc(b.graph.io, b.allocator) catch @panic("cwd");
+    const abs_root = std.fs.path.resolve(b.allocator, &.{ build_cwd, root }) catch @panic("OOM");
     const it_dir = b.pathJoin(&.{ abs_root, ".it" });
     // Integration observer reads its config from <agent dir>/.it/observer.conf.
     const observer_it = addExe(b, "observer-it", "src/observer/main.zig", target, optimize, record, .{ .path = b.pathJoin(&.{ it_dir, "observer.conf" }) });
@@ -44,7 +45,9 @@ pub fn build(b: *std.Build) void {
     }
 
     const it_opts = b.addOptions();
-    // it_observer/it_agent may be relative (default prefix); tests/integration.zig resolves them.
+    // Relative install paths (default prefix) are relative to the `zig build` cwd, not the build root;
+    // it_base records that cwd so itPaths resolves them without reading the test's cwd.
+    it_opts.addOption([]const u8, "it_base", build_cwd);
     it_opts.addOptionPathUntracked("it_observer", b.graph.path(.install_bin, "observer-it"));
     it_opts.addOptionPathUntracked("it_agent", b.graph.path(.install_bin, "armadillo-agent"));
     it_opts.addOption([]const u8, "it_dir", it_dir);
@@ -60,7 +63,6 @@ pub fn build(b: *std.Build) void {
     });
     it.root_module.addOptions("build_options", it_opts);
     const run_it = b.addRunArtifact(it);
-    run_it.setCwd(b.path("")); // option paths without an absolute prefix resolve against the build root
     run_it.step.dependOn(&install_it.step);
     run_it.step.dependOn(b.getInstallStep());
     test_step.dependOn(&run_it.step);

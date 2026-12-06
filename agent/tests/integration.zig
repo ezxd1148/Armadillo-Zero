@@ -3,20 +3,13 @@ const opts = @import("build_options");
 
 pub const ItPaths = struct { observer: []const u8, agent: []const u8, dir: []const u8 };
 
-// realPathFileAlloc returns a sentinel slice whose free size differs; copy to a plain slice.
-fn realPath(gpa: std.mem.Allocator, dir: std.Io.Dir, sub: []const u8) ![]u8 {
-    const z = try dir.realPathFileAlloc(std.testing.io, sub, gpa);
-    defer gpa.free(z);
-    return gpa.dupe(u8, z);
-}
-
-/// Absolute paths for the integration binaries and scratch dir. The build options may be
-/// relative (to the build root, the test cwd); resolve once here so children can use any cwd.
+/// Absolute paths for the integration binaries and scratch dir. it_dir is absolute; relative
+/// install paths are resolved against it_base (the absolute `zig build` cwd), never the process cwd.
 pub fn itPaths(gpa: std.mem.Allocator) !ItPaths {
-    const cwd = std.Io.Dir.cwd();
-    const observer = try realPath(gpa, cwd, opts.it_observer);
+    const root = opts.it_base;
+    const observer = try std.fs.path.resolve(gpa, &.{ root, opts.it_observer });
     errdefer gpa.free(observer);
-    const agent = try realPath(gpa, cwd, opts.it_agent);
+    const agent = try std.fs.path.resolve(gpa, &.{ root, opts.it_agent });
     errdefer gpa.free(agent);
     return .{ .observer = observer, .agent = agent, .dir = try gpa.dupe(u8, opts.it_dir) };
 }
