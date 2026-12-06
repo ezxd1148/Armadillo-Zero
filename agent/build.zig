@@ -19,10 +19,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(agent);
 
     // Integration observer reads its config from <agent dir>/.it/observer.conf.
-    // shortcut: assumes cwd is the build root (true for `zig build` in agent/); upgrade if run with -C.
-    const root = std.process.currentPathAlloc(b.graph.io, b.allocator) catch @panic("cwd");
-    const it_dir = b.pathJoin(&.{ root, ".it" });
-    const observer_it = addExe(b, "observer-it", "src/observer/main.zig", target, optimize, record, .{ .path = b.pathJoin(&.{ it_dir, "observer.conf" }) });
+    const observer_it = addExe(b, "observer-it", "src/observer/main.zig", target, optimize, record, .{ .lazy = b.path(".it/observer.conf") });
     const install_it = b.addInstallArtifact(observer_it, .{});
 
     const test_step = b.step("test", "Run unit and integration tests");
@@ -44,9 +41,9 @@ pub fn build(b: *std.Build) void {
     }
 
     const it_opts = b.addOptions();
-    it_opts.addOption([]const u8, "it_observer", b.pathJoin(&.{ root, "zig-out/bin/observer-it" }));
-    it_opts.addOption([]const u8, "it_agent", b.pathJoin(&.{ root, "zig-out/bin/armadillo-agent" }));
-    it_opts.addOption([]const u8, "it_dir", it_dir);
+    it_opts.addOptionPathUntracked("it_observer", b.graph.path(.install_bin, "observer-it"));
+    it_opts.addOptionPathUntracked("it_agent", b.graph.path(.install_bin, "armadillo-agent"));
+    it_opts.addOptionPathUntracked("it_dir", b.path(".it"));
     const it = b.addTest(.{
         .name = "integration",
         .filters = filters,
@@ -59,16 +56,20 @@ pub fn build(b: *std.Build) void {
     });
     it.root_module.addOptions("build_options", it_opts);
     const run_it = b.addRunArtifact(it);
+    run_it.setCwd(b.path("")); // option paths without an absolute prefix resolve against the build root
     run_it.step.dependOn(&install_it.step);
     run_it.step.dependOn(b.getInstallStep());
     test_step.dependOn(&run_it.step);
 }
 
-const Config = struct { path: []const u8 };
+const Config = union(enum) { path: []const u8, lazy: std.Build.LazyPath };
 
 fn configOptions(b: *std.Build, c: Config) *std.Build.Step.Options {
     const o = b.addOptions();
-    o.addOption([]const u8, "config_path", c.path);
+    switch (c) {
+        .path => |p| o.addOption([]const u8, "config_path", p),
+        .lazy => |l| o.addOptionPathUntracked("config_path", l),
+    }
     return o;
 }
 
