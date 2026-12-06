@@ -233,3 +233,187 @@ test "agent_survives_per_connection_failure" {
     const lines = try ag.waitLines(a, 2);
     try testing.expectEqual(@as(usize, 2), lines.len);
 }
+
+// ---- observer: PTY relay ----
+
+/// Agent `name` + observer login session running /bin/bash with an empty HOME.
+fn openSession(a: std.mem.Allocator, ag: *harness.Agent) !harness.Observer {
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    const p = try harness.itPaths(a);
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{p.dir});
+    std.Io.Dir.cwd().deleteTree(testing.io, home) catch {};
+    try std.Io.Dir.cwd().createDirPath(testing.io, home);
+    const env = [_][2][]const u8{ .{ "PS1", "az$ " }, .{ "HOME", home }, .{ "TERM", "xterm" }, .{ "PATH", "/usr/local/bin:/usr/bin:/bin" } };
+    return harness.Observer.start(testing.allocator, &.{}, &env, .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 });
+}
+
+fn rec(line: std.json.Value) ?std.json.ObjectMap {
+    return if (line.object.get("rec")) |r| r.object else null;
+}
+
+fn lastRec(lines: []const std.json.Value) !std.json.ObjectMap {
+    if (lines.len == 0) return error.NoLines;
+    return rec(lines[lines.len - 1]) orelse error.LastNotRecord;
+}
+
+test "observer_echoed_command_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-echo", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    // Quote splits keep each needle out of the command's own echo.
+    try ob.send("echo hello-'az'\r");
+    try ob.expect("hello-az", 5000);
+    try ob.send("exit 0\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+
+    const lines = try ag.waitEnd(a);
+    const start = rec(lines[0]).?;
+    try testing.expectEqualStrings("start", start.get("type").?.string);
+    try testing.expect(start.get("tty").?.bool);
+    try testing.expect(start.get("cmd").? == .null);
+    try testing.expectEqual(@as(i64, 80), start.get("cols").?.integer);
+    try testing.expectEqual(@as(i64, 24), start.get("rows").?.integer);
+    const out = try harness.decodedOutput(a, lines);
+    try testing.expect(std.mem.indexOf(u8, out, "echo hello-'az'") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "hello-az") != null);
+    const end = try lastRec(lines);
+    try testing.expectEqualStrings("end", end.get("type").?.string);
+    try testing.expectEqual(@as(i64, 0), end.get("exit").?.integer);
+    try testing.expect(end.get("signal").? == .null);
+}
+
+test "observer_password_canary_never_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-canary", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("read -s -p p'w: ' x; echo got-${#x}\r");
+    try ob.expect("pw: ", 5000);
+    // `read -s` turns echo off around its prompt; give it a moment before typing.
+    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    try ob.send("s3cr3t-canary\r");
+    try ob.expect("got-13", 5000);
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+    try testing.expect(std.mem.indexOf(u8, try ag.spoolBytes(a), "s3cr3t-canary") == null);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "s3cr3t-canary") == null);
+}
+
+test "observer_exit_code_passthrough" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-exit", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("exit 7\r");
+    try testing.expectEqual(@as(u8, 7), try ob.wait(5000));
+    const end = try lastRec(try ag.waitEnd(a));
+    try testing.expectEqualStrings("end", end.get("type").?.string);
+    try testing.expectEqual(@as(i64, 7), end.get("exit").?.integer);
+}
+
+test "observer_ctrl_c_reaches_foreground_program" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-intr", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("sleep 100\r");
+    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    try ob.send("\x03");
+    try ob.send("echo after-'int'\r");
+    try ob.expect("after-int", 5000);
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+}
+
+test "observer_binary_output_round_trips" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-bin", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("printf '\\xff\\xfe\\x01AZ\\x80'\r");
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+    const out = try harness.decodedOutput(a, try ag.waitEnd(a));
+    try testing.expect(std.mem.indexOf(u8, out, "\xff\xfe\x01AZ\x80") != null);
+}
+
+test "observer_large_output_not_lost" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-large", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("seq 1 200000\r");
+    try ob.expect("199999\r\n200000\r\n", 30000);
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(10000));
+
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+    const out = try harness.decodedOutput(a, lines);
+    try testing.expect(std.mem.indexOf(u8, out, "\r\n199999\r\n200000\r\n") != null);
+    try testing.expect(std.mem.count(u8, out, "\r\n") >= 200000);
+    for (lines, 0..) |l, i| {
+        const r = rec(l) orelse return error.AgentEvent;
+        try testing.expectEqual(@as(i64, @intCast(i)), r.get("seq").?.integer);
+        if (std.mem.eql(u8, r.get("type").?.string, "out")) {
+            const n = try std.base64.standard.Decoder.calcSizeForSlice(r.get("data").?.string);
+            try testing.expect(n <= 4096);
+        }
+    }
+}
+
+test "observer_resize_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-resize", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("echo ready-'az'\r");
+    try ob.expect("ready-az", 5000);
+    try ob.resize(100, 30);
+    testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    try ob.send("stty size\r");
+    try ob.expect("30 100\r\n", 5000);
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+
+    const lines = try ag.waitEnd(a);
+    for (lines) |l| {
+        const r = rec(l) orelse continue;
+        if (!std.mem.eql(u8, r.get("type").?.string, "resize")) continue;
+        try testing.expectEqual(@as(i64, 100), r.get("cols").?.integer);
+        try testing.expectEqual(@as(i64, 30), r.get("rows").?.integer);
+        break;
+    } else return error.NoResizeRecord;
+}

@@ -142,6 +142,34 @@ pub const Agent = struct {
         return out.items;
     }
 
+    /// `spoolLines`, retried for up to 3 s until the last envelope closes the session
+    /// (an `end` record or an `abnormal_end` agent event). Pass an arena.
+    pub fn waitEnd(self: *Agent, gpa: Allocator) ![]std.json.Value {
+        var waited: i64 = 0;
+        while (true) {
+            const lines = try self.spoolLines(gpa);
+            if (lines.len > 0) {
+                const last = lines[lines.len - 1].object;
+                if (last.get("rec")) |r| if (std.mem.eql(u8, r.object.get("type").?.string, "end")) return lines;
+                if (last.get("agent")) |ev| if (std.mem.eql(u8, ev.object.get("type").?.string, "abnormal_end")) return lines;
+            }
+            if (waited >= 3000) return lines;
+            sleepMs(10);
+            waited += 10;
+        }
+    }
+
+    /// Raw bytes of every spool file, concatenated. Pass an arena.
+    pub fn spoolBytes(self: *Agent, gpa: Allocator) ![]u8 {
+        const io = std.testing.io;
+        var dir = try std.Io.Dir.openDirAbsolute(io, self.spool, .{ .iterate = true });
+        defer dir.close(io);
+        var out: std.ArrayList(u8) = .empty;
+        var it = dir.iterate();
+        while (try it.next(io)) |ent| try out.appendSlice(gpa, try dir.readFileAlloc(io, ent.name, gpa, .limited(64 * 1024 * 1024)));
+        return out.items;
+    }
+
     /// `spoolLines`, retried for up to 3 s until at least `n` envelopes exist. Pass an arena.
     pub fn waitLines(self: *Agent, gpa: Allocator, n: usize) ![]std.json.Value {
         var waited: i64 = 0;
@@ -181,3 +209,140 @@ pub fn decodedOutput(gpa: Allocator, lines: []const std.json.Value) ![]u8 {
     }
     return out.toOwnedSlice(gpa);
 }
+
+extern "c" fn forkpty(amaster: *c_int, name: ?[*]u8, termp: ?*const std.posix.termios, winp: ?*const std.posix.winsize) std.posix.pid_t;
+extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
+
+fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
+}
+
+/// Writes `<it_dir>/observer.conf`, the config `observer-it` reads.
+pub fn writeConfig(socket_path: []const u8, shell: []const u8) !void {
+    const io = std.testing.io;
+    try std.Io.Dir.cwd().createDirPath(io, opts.it_dir);
+    var buf: [4096]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "socket = {s}\nshell = {s}\n", .{ socket_path, shell });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.it_dir ++ "/observer.conf", .data = text });
+}
+
+/// `observer-it` running on a fresh PTY; the test drives the master side like a terminal.
+pub const Observer = struct {
+    gpa: Allocator,
+    pid: std.posix.pid_t, // 0 once reaped
+    master: std.posix.fd_t, // -1 after hangup
+    transcript: std.ArrayList(u8) = .empty,
+    pos: usize = 0, // `expect` searches from here: each match consumes the transcript up to its end
+
+    /// `args` is the full argv; empty means `{"-armadillo-observer"}` (a login). `env` is the
+    /// complete environment.
+    pub fn start(gpa: Allocator, args: []const []const u8, env: []const [2][]const u8, ws: std.posix.winsize) !Observer {
+        const p = try itPaths(gpa);
+        defer for ([_][]const u8{ p.observer, p.agent, p.dir }) |s| gpa.free(s);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const argv_src: []const []const u8 = if (args.len == 0) &.{"-armadillo-observer"} else args;
+        const argv = try a.allocSentinel(?[*:0]const u8, argv_src.len, null);
+        for (argv_src, argv) |s, *d| d.* = try a.dupeSentinel(u8, s, 0);
+        const envp = try a.allocSentinel(?[*:0]const u8, env.len, null);
+        for (env, envp) |kv, *d| d.* = try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ kv[0], kv[1] }, 0);
+        const path = try a.dupeSentinel(u8, p.observer, 0);
+        var w = ws;
+        var m: c_int = -1;
+        const pid = forkpty(&m, null, null, &w);
+        if (pid < 0) return error.ForkptyFailed;
+        if (pid == 0) {
+            _ = std.c.execve(path, argv, envp);
+            std.c._exit(127);
+        }
+        return .{ .gpa = gpa, .pid = pid, .master = m };
+    }
+
+    /// SIGKILL if still running, reap, close the master.
+    pub fn deinit(self: *Observer) void {
+        if (self.pid > 0) {
+            _ = std.c.kill(self.pid, .KILL);
+            _ = std.c.waitpid(self.pid, null, 0);
+        }
+        if (self.master >= 0) _ = std.c.close(self.master);
+        self.transcript.deinit(self.gpa);
+    }
+
+    pub fn send(self: *Observer, bytes: []const u8) !void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = std.c.write(self.master, bytes[off..].ptr, bytes.len - off);
+            if (n <= 0) return error.WriteFailed;
+            off += @intCast(n);
+        }
+    }
+
+    /// Appends whatever the master yields within `timeout_ms`; false on EOF/EIO.
+    fn pump(self: *Observer, timeout_ms: i32) !bool {
+        if (self.master < 0) return false;
+        var pfd = [1]std.c.pollfd{.{ .fd = self.master, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&pfd, 1, timeout_ms) <= 0) return true;
+        var buf: [65536]u8 = undefined;
+        const n = std.c.read(self.master, &buf, buf.len);
+        if (n <= 0) return false;
+        try self.transcript.appendSlice(self.gpa, buf[0..@intCast(n)]);
+        return true;
+    }
+
+    /// Reads the master until `needle` appears after the previous match; else error.Timeout
+    /// with the transcript tail on stderr.
+    pub fn expect(self: *Observer, needle: []const u8, timeout_ms: u32) !void {
+        const deadline = nowMs() + timeout_ms;
+        var scanned = self.pos;
+        while (true) {
+            if (std.mem.indexOfPos(u8, self.transcript.items, scanned, needle)) |i| {
+                self.pos = i + needle.len;
+                return;
+            }
+            scanned = @max(self.pos, self.transcript.items.len -| (needle.len -| 1));
+            const left = deadline - nowMs();
+            if (left <= 0 or !try self.pump(@intCast(@min(left, 100)))) break;
+        }
+        const t = self.transcript.items;
+        std.debug.print("expect {f} timed out; transcript tail:\n{f}\n", .{ std.zig.fmtString(needle), std.zig.fmtString(t[t.len -| 4000..]) });
+        return error.Timeout;
+    }
+
+    /// TIOCSWINSZ on the master; the kernel sends SIGWINCH to the observer.
+    pub fn resize(self: *Observer, cols: u16, rows: u16) !void {
+        var ws: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+        if (ioctl(self.master, std.c.T.IOCSWINSZ, &ws) != 0) return error.ResizeFailed;
+    }
+
+    /// Exit code (128+sig for signals), draining the master meanwhile so the observer never blocks.
+    pub fn wait(self: *Observer, timeout_ms: u32) !u8 {
+        if (self.pid <= 0) return error.NotRunning;
+        const deadline = nowMs() + timeout_ms;
+        while (true) {
+            var st: c_int = 0;
+            const r = std.c.waitpid(self.pid, &st, std.c.W.NOHANG);
+            if (r < 0) return error.WaitFailed;
+            if (r == self.pid) {
+                self.pid = 0;
+                const s: u32 = @bitCast(st);
+                if (std.c.W.IFEXITED(s)) return std.c.W.EXITSTATUS(s);
+                return 128 + @as(u8, @intCast(@backingInt(std.c.W.TERMSIG(s))));
+            }
+            if (nowMs() >= deadline) return error.Timeout;
+            if (!try self.pump(10)) sleepMs(5);
+        }
+    }
+
+    pub fn kill(self: *Observer, sig: u8) void {
+        if (self.pid > 0) _ = std.c.kill(self.pid, @fromBackingInt(@intCast(sig)));
+    }
+
+    /// Closes the master: the observer's terminal hangs up.
+    pub fn hangup(self: *Observer) void {
+        if (self.master >= 0) _ = std.c.close(self.master);
+        self.master = -1;
+    }
+};
