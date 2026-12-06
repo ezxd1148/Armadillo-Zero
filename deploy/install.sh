@@ -53,7 +53,15 @@ done
 # 3. Snapshot all prior state before the FIRST mutation. One private dir
 #    (0700 by mktemp -d), removed on every exit.
 SNAP="$(mktemp -d)"
-trap 'rm -rf "${SNAP}"' EXIT
+KEEP_SNAP=0  # set by rollback when a restore failed: keep the snapshot for manual recovery
+trap '[[ "${KEEP_SNAP}" -eq 1 ]] || rm -rf "${SNAP}"' EXIT
+
+# Atomic executable replacement: temp file in the same dir, then rename
+# (rename never hits ETXTBSY on a running binary).
+atomic_install() {  # SRC DEST
+    local tmp="$(dirname "$2")/.$(basename "$2").tmp.$$"
+    install -m 0755 -o root -g root "$1" "${tmp}" && mv -f "${tmp}" "$2" || { rm -f "${tmp}"; return 1; }
+}
 
 SNIPPET_WAS_PRESENT=0
 if [[ -e "${SNIPPET}" ]]; then
@@ -113,6 +121,8 @@ CHSH_MODE="$(stat -c %a /usr/bin/chsh 2>/dev/null || true)"
 rollback() {
     echo "install: failure — rolling back to the pre-install snapshot" >&2
     local i
+    trap - ERR INT TERM
+    set +e  # one failed restore must not abort the rest
     for i in "${!PREV_USERS[@]}"; do
         usermod -s "${PREV_SHELLS[$i]}" "${PREV_USERS[$i]}" || true
     done
@@ -125,35 +135,35 @@ rollback() {
         chmod "${CHSH_MODE}" /usr/bin/chsh || true
     fi
     if [[ "${SNIPPET_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/sshd-snippet" "${SNIPPET}"
+        cp "${SNAP}/sshd-snippet" "${SNIPPET}" || KEEP_SNAP=1
     else
         rm -f "${SNIPPET}"
     fi
     if [[ "${USERS_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/observed-users" "${USERS_FILE}"
+        cp "${SNAP}/observed-users" "${USERS_FILE}" || KEEP_SNAP=1
     else
         rm -f "${USERS_FILE}"
     fi
     if [[ "${CONF_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/observer.conf" "${CONF_FILE}"
+        cp "${SNAP}/observer.conf" "${CONF_FILE}" || KEEP_SNAP=1
     else
         rm -f "${CONF_FILE}"
     fi
     # Restore or remove the installed executables.
     if [[ "${OBS_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/armadillo-observer" /usr/local/bin/armadillo-observer
+        atomic_install "${SNAP}/armadillo-observer" /usr/local/bin/armadillo-observer || KEEP_SNAP=1
     else
         rm -f /usr/local/bin/armadillo-observer
     fi
     if [[ "${AGENT_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/armadillo-agent" /usr/local/bin/armadillo-agent
+        atomic_install "${SNAP}/armadillo-agent" /usr/local/bin/armadillo-agent || KEEP_SNAP=1
     else
         rm -f /usr/local/bin/armadillo-agent
     fi
     # Unit file last among the files, then reload, then service state: the
     # service only (re)starts once every artifact is back in place.
     if [[ "${UNIT_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/armadillo-agent.service" "${UNIT_FILE}"
+        cp "${SNAP}/armadillo-agent.service" "${UNIT_FILE}" || KEEP_SNAP=1
     else
         systemctl disable --quiet --now armadillo-agent || true
         rm -f "${UNIT_FILE}"
@@ -178,6 +188,9 @@ rollback() {
         userdel armadillo || true
     fi
     systemctl reload sshd || true
+    if [[ "${KEEP_SNAP}" -eq 1 ]]; then
+        echo "install: a restore FAILED; snapshot kept for manual recovery at ${SNAP}" >&2
+    fi
     exit 1
 }
 trap rollback ERR INT TERM
@@ -196,7 +209,8 @@ fi
 
 # 6. Binaries and observer config.
 install -d -o root -g root -m 0755 /usr/local/bin /etc/armadillo
-install -o root -g root -m 0755 "${BIN_DIR}/armadillo-observer" "${BIN_DIR}/armadillo-agent" /usr/local/bin/
+atomic_install "${BIN_DIR}/armadillo-observer" /usr/local/bin/armadillo-observer
+atomic_install "${BIN_DIR}/armadillo-agent" /usr/local/bin/armadillo-agent
 install -o root -g root -m 0644 "${SCRIPT_DIR}/observer.conf" "${CONF_FILE}"
 
 # 7. Persist the managed user set: union the new users into
