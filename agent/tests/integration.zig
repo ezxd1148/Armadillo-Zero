@@ -658,3 +658,100 @@ test "observer_hangup_trap_output_recorded" {
     try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
     try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "bye-trap") != null);
 }
+
+test "observer_command_without_tty_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-cmd-pipe", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+
+    const cmd = "printf hi; printf err >&2; exit 3";
+    const r = try harness.runPiped(a, &.{ "armadillo-observer", "-c", cmd }, try sessionEnv(a, &.{}), "");
+    try testing.expectEqual(@as(u8, 3), r.code);
+    try testing.expectEqualStrings("hi", r.stdout);
+    try testing.expectEqualStrings("err", r.stderr);
+
+    const lines = try ag.waitEnd(a);
+    const start = rec(lines[0]).?;
+    try testing.expectEqualStrings("start", start.get("type").?.string);
+    try testing.expect(!start.get("tty").?.bool);
+    try testing.expectEqualStrings(cmd, start.get("cmd").?.string);
+    const out = try harness.decodedOutput(a, lines);
+    try testing.expect(std.mem.indexOf(u8, out, "hi") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "err") != null);
+    const end = try lastRec(lines);
+    try testing.expectEqualStrings("end", end.get("type").?.string);
+    try testing.expectEqual(@as(i64, 3), end.get("exit").?.integer);
+}
+
+test "observer_command_with_tty_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-cmd-tty", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    var ob = try harness.Observer.start(testing.allocator, &.{ "x", "-c", "echo tty-cmd" }, try sessionEnv(a, &.{}), ws80x24);
+    defer ob.deinit();
+
+    try ob.expect("tty-cmd", 5000);
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+    const lines = try ag.waitEnd(a);
+    const start = rec(lines[0]).?;
+    try testing.expect(start.get("tty").?.bool);
+    try testing.expectEqualStrings("echo tty-cmd", start.get("cmd").?.string);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "tty-cmd") != null);
+    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+}
+
+test "observer_file_transfer_not_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-sftp", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    const p = try harness.itPaths(a);
+    const bin = try std.fmt.allocPrint(a, "{s}/bin", .{p.dir});
+    try std.Io.Dir.cwd().createDirPath(testing.io, bin);
+    const server = try std.fmt.allocPrint(a, "{s}/sftp-server", .{bin});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = server, .data = "#!/bin/sh\nprintf SECRETFILE\n", .flags = .{ .permissions = .fromMode(0o755) } });
+
+    const r = try harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{}), "");
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expectEqualStrings("SECRETFILE", r.stdout);
+
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqualStrings("start", rec(lines[0]).?.get("type").?.string);
+    try testing.expectEqualStrings("end", rec(lines[1]).?.get("type").?.string);
+    const raw = try ag.spoolBytes(a);
+    var b64: [std.base64.standard.Encoder.calcSize("SECRETFILE".len)]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, raw, "SECRETFILE") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, std.base64.standard.Encoder.encode(&b64, "SECRETFILE")) == null);
+}
+
+test "observer_non_tty_login_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-login-pipe", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+
+    const r = try harness.runPiped(a, &.{"-armadillo-observer"}, try sessionEnv(a, &.{}), "echo piped\n");
+    try testing.expectEqual(@as(u8, 0), r.code);
+    // A login shell sources /etc/profile, which may print escape codes of its own.
+    try testing.expect(std.mem.indexOf(u8, r.stdout, "piped\n") != null);
+
+    const lines = try ag.waitEnd(a);
+    const start = rec(lines[0]).?;
+    try testing.expect(!start.get("tty").?.bool);
+    try testing.expect(start.get("cmd").? == .null);
+    const out = try harness.decodedOutput(a, lines);
+    try testing.expect(std.mem.indexOf(u8, out, "piped\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "echo piped") == null); // stdin is never recorded
+    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+}

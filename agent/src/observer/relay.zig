@@ -28,6 +28,7 @@ pub fn signalMask() posix.sigset_t {
     posix.sigaddset(&s, .WINCH);
     posix.sigaddset(&s, .HUP);
     posix.sigaddset(&s, .TERM);
+    posix.sigaddset(&s, .PIPE); // blocked so writes to a closed pipe fail with EPIPE instead
     return s;
 }
 
@@ -67,16 +68,42 @@ const flush_cap_ms = 2000;
 /// drains the master, queues `end` and flushes (best effort, <= 2 s). stdin bytes only
 /// ever go to the master. Errors only while the child is alive (the caller reaps it).
 pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBuf, t0_ms: u64) !ExitStatus {
+    return relay(.{ .pty = master, .input = master, .srcs = .{ master, -1 } }, child, sock, out, t0_ms);
+}
+
+/// `run` without a PTY: stdin -> `child_stdin` (closed when our stdin ends), `child_stdout`
+/// -> our stdout and `child_stderr` -> our stderr, both also into `out`. `out == null`
+/// records nothing (file transfer): no records, not even `end`. The child must lead its
+/// own process group (hangup signals `-child`).
+pub fn runPiped(child: posix.pid_t, child_stdin: posix.fd_t, child_stdout: posix.fd_t, child_stderr: posix.fd_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u64) !ExitStatus {
+    return relay(.{ .pty = null, .input = child_stdin, .srcs = .{ child_stdout, child_stderr } }, child, sock, out, t0_ms);
+}
+
+const Fds = struct {
+    /// PTY mode: stdin EOF hangs up the child and SIGWINCH resizes this master.
+    pty: ?posix.fd_t,
+    /// Where stdin bytes go.
+    input: posix.fd_t,
+    /// Child output; `srcs[i]` is copied to our fd `1 + i` (-1: unused).
+    srcs: [2]posix.fd_t,
+};
+
+fn hasRoom(out: ?*OutBuf) bool {
+    return if (out) |o| o.hasRoom() else true;
+}
+
+fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u64) !ExitStatus {
     const mask = signalMask();
     const sfd = c.signalfd(-1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
     if (sfd < 0) return error.SignalfdFailed;
     defer _ = c.close(sfd);
 
-    var pend: [4096]u8 = undefined; // stdin bytes not yet written to the master
+    var pend: [4096]u8 = undefined; // stdin bytes not yet written to `input`
     var pend_off: usize = 0;
     var pend_len: usize = 0;
     var stdin_open = true;
-    var master_open = true;
+    var input = io.input;
+    var src_open = [2]bool{ io.srcs[0] >= 0, io.srcs[1] >= 0 };
     var status: ?ExitStatus = null;
     var hup = false; // outer hangup, SIGHUP or SIGTERM: hang up the shell
     var kill_at: ?u64 = null; // SIGKILL deadline once the shell has been sent SIGHUP
@@ -87,22 +114,27 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
     while (true) {
         var now = monoMs() -| t0_ms;
         // Not reading the master for lack of queue room is backpressure, not quiet.
-        if (status != null and !out.hasRoom()) last_read = now;
+        if (status != null and !hasRoom(out)) last_read = now;
         if (status == null) if (kill_at) |k| if (now >= k) {
             _ = c.kill(-child, .KILL); // it ignored SIGHUP
             kill_at = now + kill_after_ms; // stays set so SIGHUP is never re-sent
         };
-        if (status != null and (!master_open or now >= last_read + quiet_ms or now >= exited_at + drain_cap_ms)) break;
+        if (status != null and (!(src_open[0] or src_open[1]) or now >= last_read + quiet_ms or now >= exited_at + drain_cap_ms)) break;
 
-        const want_master = master_open and (out.hasRoom() or pend_len > 0);
-        var fds = [4]c.pollfd{
+        const room = hasRoom(out);
+        const queued = if (out) |o| o.queued().len > 0 else false;
+        var fds = [6]c.pollfd{
             .{ .fd = if (stdin_open and pend_len == 0 and status == null) 0 else -1, .events = c.POLL.IN, .revents = 0 },
-            .{ .fd = if (want_master) master else -1, .events = @as(i16, if (out.hasRoom()) c.POLL.IN else 0) | @as(i16, if (pend_len > 0) c.POLL.OUT else 0), .revents = 0 },
-            .{ .fd = if (out.queued().len > 0) sock else -1, .events = c.POLL.OUT, .revents = 0 },
+            .{ .fd = if (pend_len > 0) input else -1, .events = c.POLL.OUT, .revents = 0 },
+            .{ .fd = if (src_open[0] and room) io.srcs[0] else -1, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = if (src_open[1] and room) io.srcs[1] else -1, .events = c.POLL.IN, .revents = 0 },
+            .{ .fd = if (queued) sock else -1, .events = c.POLL.OUT, .revents = 0 },
             .{ .fd = sfd, .events = c.POLL.IN, .revents = 0 },
         };
         var timeout: i64 = -1;
-        if (out.nextDeadlineMs()) |d| timeout = @intCast(d -| now);
+        if (out) |o| if (o.nextDeadlineMs()) |d| {
+            timeout = @intCast(d -| now);
+        };
         if (status != null) {
             const q: i64 = @intCast((last_read + quiet_ms) -| now);
             timeout = if (timeout < 0) q else @min(timeout, q);
@@ -116,12 +148,12 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
         }
         now = monoMs() -| t0_ms;
 
-        if (fds[3].revents != 0) {
+        if (fds[5].revents != 0) {
             var si: linux.signalfd_siginfo = undefined;
             while (c.read(sfd, @ptrCast(&si), @sizeOf(linux.signalfd_siginfo)) > 0) {
-                if (si.signo == @backingInt(posix.SIG.WINCH)) if (pty.getWinsize(0)) |ws| {
+                if (si.signo == @backingInt(posix.SIG.WINCH)) if (io.pty) |master| if (pty.getWinsize(0)) |ws| {
                     pty.setWinsize(master, ws);
-                    try out.addResize(ws.col, ws.row, now);
+                    if (out) |o| try o.addResize(ws.col, ws.row, now);
                 };
                 if (si.signo == @backingInt(posix.SIG.HUP) or si.signo == @backingInt(posix.SIG.TERM)) hup = true;
             }
@@ -142,38 +174,44 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
                 pend_off = 0;
                 pend_len = @intCast(n);
             } else if (n == 0 or posix.errno(n) != .INTR and posix.errno(n) != .AGAIN) {
-                stdin_open = false; // outer terminal hung up (EOF/EIO)
-                hup = true;
+                stdin_open = false; // EOF/EIO: on a PTY the outer terminal hung up
+                if (io.pty != null) hup = true;
             }
         }
 
-        if (fds[1].revents & c.POLL.OUT != 0 or (pend_len > 0 and fds[1].revents & (c.POLL.HUP | c.POLL.ERR) != 0)) {
-            const n = c.write(master, pend[pend_off..].ptr, pend_len - pend_off);
+        if (fds[1].revents != 0) {
+            const n = c.write(input, pend[pend_off..].ptr, pend_len - pend_off);
             if (n > 0) {
                 pend_off += @intCast(n);
                 if (pend_off == pend_len) pend_len = 0;
             } else if (posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) {
-                pend_len = 0; // master gone: typed bytes are dropped, never recorded
+                pend_len = 0; // child side gone: typed bytes are dropped, never recorded
             }
         }
+        // Piped: pass our stdin's EOF on to the child once everything read has been written.
+        if (io.pty == null and !stdin_open and pend_len == 0 and input >= 0) {
+            _ = c.close(input);
+            input = -1;
+        }
 
-        if (fds[1].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0 and out.hasRoom()) {
-            const n = c.read(master, &buf, buf.len);
+        for (0..2) |i| if (fds[2 + i].revents != 0 and hasRoom(out)) {
+            const n = c.read(io.srcs[i], &buf, buf.len);
             if (n > 0) {
                 const data = buf[0..@intCast(n)];
-                writeStdout(data);
-                try out.addOutput(data, now);
+                writeAll(@intCast(1 + i), data);
+                if (out) |o| try o.addOutput(data, now);
                 last_read = now;
             } else if (n == 0 or posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) {
-                master_open = false; // EIO: every slave fd is closed
+                src_open[i] = false; // EOF, or EIO once every PTY slave fd is closed
             }
-        }
+        };
 
-        if (fds[2].revents != 0) {
-            const q = out.queued();
+        if (fds[4].revents != 0) {
+            const o = out.?;
+            const q = o.queued();
             const n = c.send(sock, q.ptr, q.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
             if (n > 0) {
-                out.consume(@intCast(n));
+                o.consume(@intCast(n));
             } else if (posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) {
                 if (status == null) return error.RecorderDisconnected;
                 break;
@@ -186,17 +224,19 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
             kill_at = now + kill_after_ms;
         }
 
-        try out.tick(now);
+        if (out) |o| try o.tick(now);
     }
 
     const st = status.?;
-    try out.addEnd(st.exit, st.signal, monoMs() -| t0_ms);
-    flush(sock, out);
+    if (out) |o| {
+        try o.addEnd(st.exit, st.signal, monoMs() -| t0_ms);
+        flush(sock, o);
+    }
     return st;
 }
 
 /// Sends the queue, waiting at most `flush_cap_ms`; gives up on any socket error.
-fn flush(sock: posix.fd_t, out: *OutBuf) void {
+pub fn flush(sock: posix.fd_t, out: *OutBuf) void {
     const deadline = monoMs() + flush_cap_ms;
     while (out.queued().len > 0) {
         const now = monoMs();
@@ -212,16 +252,16 @@ fn flush(sock: posix.fd_t, out: *OutBuf) void {
 }
 
 /// Best effort: the user's terminal going away must not stop the recording.
-fn writeStdout(data: []const u8) void {
+fn writeAll(fd: posix.fd_t, data: []const u8) void {
     var off: usize = 0;
     while (off < data.len) {
-        const n = c.write(1, data[off..].ptr, data.len - off);
+        const n = c.write(fd, data[off..].ptr, data.len - off);
         if (n > 0) {
             off += @intCast(n);
         } else switch (posix.errno(n)) {
             .INTR => {},
             .AGAIN => {
-                var pfd = [1]c.pollfd{.{ .fd = 1, .events = c.POLL.OUT, .revents = 0 }};
+                var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
                 _ = c.poll(&pfd, 1, 1000);
             },
             else => return,

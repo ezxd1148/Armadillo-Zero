@@ -255,6 +255,104 @@ pub fn writeConfig(socket_path: []const u8, shell: []const u8) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.it_dir ++ "/observer.conf", .data = text });
 }
 
+const ExecArgs = struct { path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8 };
+
+/// execve arguments for `path`; empty `args` means `{"-armadillo-observer"}` (a login).
+fn execArgs(a: Allocator, path: []const u8, args: []const []const u8, env: []const [2][]const u8) !ExecArgs {
+    const argv_src: []const []const u8 = if (args.len == 0) &.{"-armadillo-observer"} else args;
+    const argv = try a.allocSentinel(?[*:0]const u8, argv_src.len, null);
+    for (argv_src, argv) |s, *d| d.* = try a.dupeSentinel(u8, s, 0);
+    const envp = try a.allocSentinel(?[*:0]const u8, env.len, null);
+    for (env, envp) |kv, *d| d.* = try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ kv[0], kv[1] }, 0);
+    return .{ .path = try a.dupeSentinel(u8, path, 0), .argv = argv, .envp = envp };
+}
+
+/// Runs `observer-it` on pipes (no PTY): writes `stdin_bytes` then closes its stdin, collects
+/// stdout and stderr until both close (≤ 10 s, else SIGKILL and error.Timeout), and reaps it.
+/// `code` is the exit code, or 128+signal. The output slices are owned by the caller.
+pub fn runPiped(gpa: Allocator, args: []const []const u8, env: []const [2][]const u8, stdin_bytes: []const u8) !struct { code: u8, stdout: []u8, stderr: []u8 } {
+    const p = try itPaths(gpa);
+    defer for ([_][]const u8{ p.observer, p.agent, p.dir }) |s| gpa.free(s);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const x = try execArgs(arena.allocator(), p.observer, args, env);
+
+    var pipes: [3][2]c_int = .{ .{ -1, -1 }, .{ -1, -1 }, .{ -1, -1 } };
+    defer for (pipes) |pp| for (pp) |fd| if (fd >= 0) {
+        _ = std.c.close(fd);
+    };
+    for (&pipes) |*pp| if (std.c.pipe2(pp, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = std.c.dup2(pipes[0][0], 0);
+        _ = std.c.dup2(pipes[1][1], 1);
+        _ = std.c.dup2(pipes[2][1], 2);
+        _ = std.c.execve(x.path, x.argv, x.envp);
+        std.c._exit(127);
+    }
+    for ([_]*c_int{ &pipes[0][0], &pipes[1][1], &pipes[2][1] }) |fd| {
+        _ = std.c.close(fd.*);
+        fd.* = -1;
+    }
+
+    var outs: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    errdefer for (&outs) |*o| o.deinit(gpa);
+    var off: usize = 0;
+    const deadline = nowMs() + 10_000;
+    while (pipes[1][0] >= 0 or pipes[2][0] >= 0) {
+        if (off == stdin_bytes.len and pipes[0][1] >= 0) {
+            _ = std.c.close(pipes[0][1]);
+            pipes[0][1] = -1;
+        }
+        const left = deadline - nowMs();
+        if (left <= 0) {
+            _ = std.c.kill(pid, .KILL);
+            _ = std.c.waitpid(pid, null, 0);
+            return error.Timeout;
+        }
+        var pfd = [3]std.c.pollfd{
+            .{ .fd = pipes[0][1], .events = std.c.POLL.OUT, .revents = 0 },
+            .{ .fd = pipes[1][0], .events = std.c.POLL.IN, .revents = 0 },
+            .{ .fd = pipes[2][0], .events = std.c.POLL.IN, .revents = 0 },
+        };
+        if (std.c.poll(&pfd, pfd.len, @intCast(left)) <= 0) continue;
+        if (pfd[0].revents != 0) {
+            // POLLOUT on a pipe guarantees room for PIPE_BUF bytes, so this write never blocks.
+            const n = std.c.write(pipes[0][1], stdin_bytes[off..].ptr, @min(stdin_bytes.len - off, 4096));
+            off = if (n > 0) off + @as(usize, @intCast(n)) else stdin_bytes.len; // EPIPE: give up on stdin
+        }
+        for (0..2) |i| if (pfd[1 + i].revents != 0) {
+            const fd = &pipes[1 + i][0];
+            var buf: [65536]u8 = undefined;
+            const n = std.c.read(fd.*, &buf, buf.len);
+            if (n > 0) {
+                try outs[i].appendSlice(gpa, buf[0..@intCast(n)]);
+            } else {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        };
+    }
+    while (true) {
+        var st: c_int = 0;
+        const r = std.c.waitpid(pid, &st, std.c.W.NOHANG);
+        if (r == pid) {
+            const s: u32 = @bitCast(st);
+            const code: u8 = if (std.c.W.IFEXITED(s)) std.c.W.EXITSTATUS(s) else 128 + @as(u8, @intCast(@backingInt(std.c.W.TERMSIG(s))));
+            const stdout = try outs[0].toOwnedSlice(gpa);
+            return .{ .code = code, .stdout = stdout, .stderr = try outs[1].toOwnedSlice(gpa) };
+        }
+        if (r < 0) return error.WaitFailed;
+        if (nowMs() >= deadline) {
+            _ = std.c.kill(pid, .KILL);
+            _ = std.c.waitpid(pid, null, 0);
+            return error.Timeout;
+        }
+        sleepMs(5);
+    }
+}
+
 /// `observer-it` running on a fresh PTY; the test drives the master side like a terminal.
 pub const Observer = struct {
     gpa: Allocator,
@@ -281,20 +379,14 @@ pub const Observer = struct {
         defer for ([_][]const u8{ p.observer, p.agent, p.dir }) |s| gpa.free(s);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const a = arena.allocator();
-        const argv_src: []const []const u8 = if (args.len == 0) &.{"-armadillo-observer"} else args;
-        const argv = try a.allocSentinel(?[*:0]const u8, argv_src.len, null);
-        for (argv_src, argv) |s, *d| d.* = try a.dupeSentinel(u8, s, 0);
-        const envp = try a.allocSentinel(?[*:0]const u8, env.len, null);
-        for (env, envp) |kv, *d| d.* = try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ kv[0], kv[1] }, 0);
-        const path = try a.dupeSentinel(u8, p.observer, 0);
+        const x = try execArgs(arena.allocator(), p.observer, args, env);
         var w = ws;
         var m: c_int = -1;
         const pid = forkpty(&m, null, null, &w);
         if (pid < 0) return error.ForkptyFailed;
         if (pid == 0) {
-            if (orphan) orphanThenExec(path, argv, envp);
-            _ = std.c.execve(path, argv, envp);
+            if (orphan) orphanThenExec(x.path, x.argv, x.envp);
+            _ = std.c.execve(x.path, x.argv, x.envp);
             std.c._exit(127);
         }
         return .{ .gpa = gpa, .pid = pid, .master = m };

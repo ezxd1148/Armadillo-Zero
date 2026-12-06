@@ -29,10 +29,10 @@ fn run(init: std.process.Init) !u8 {
     const raw_args = try init.minimal.args.toSlice(arena);
     const args = try arena.alloc([]const u8, raw_args.len);
     for (raw_args, args) |s, *d| d.* = s;
-    switch (try meta.parseArgs(args)) {
-        .login => {},
-        .command => return error.CommandModeUnsupported, // shortcut: `-c` lands in a later task
-    }
+    const cmd: ?[]const u8 = switch (try meta.parseArgs(args)) {
+        .login => null,
+        .command => |s| s,
+    };
 
     // Blocked from here on so a SIGHUP/SIGTERM can never leave the terminal raw; the relay
     // reads them from its signalfd.
@@ -66,7 +66,7 @@ fn run(init: std.process.Init) !u8 {
         .wall = record.isoWall(&wbuf, realMs(), false),
         .user = user,
         .tty = tty,
-        .cmd = null,
+        .cmd = cmd,
         .src = meta.srcFromSshConnection(&sbuf, init.environ_map.get("SSH_CONNECTION")),
         .cols = if (ws) |w| w.col else 80,
         .rows = if (ws) |w| w.row else 24,
@@ -75,16 +75,62 @@ fn run(init: std.process.Init) !u8 {
     try init.environ_map.put("SHELL", cfg.shell);
     const envp = try init.environ_map.createPosixBlock(arena, .{});
     const path = try arena.dupeSentinel(u8, cfg.shell, 0);
-    const argv0 = try std.fmt.allocPrintSentinel(arena, "-{s}", .{std.fs.path.basename(cfg.shell)}, 0);
-    const argv = [_:null]?[*:0]const u8{argv0};
+    const login_argv = [_:null]?[*:0]const u8{try std.fmt.allocPrintSentinel(arena, "-{s}", .{std.fs.path.basename(cfg.shell)}, 0)};
+    const cmd_argv = [_:null]?[*:0]const u8{ path, "-c", try arena.dupeSentinel(u8, cmd orelse "", 0) };
+    const argv: [*:null]const ?[*:0]const u8 = if (cmd != null) &cmd_argv else &login_argv;
 
-    const child = try pty.spawn(path, &argv, envp.slice.ptr, ws);
+    if (tty) {
+        const child = try pty.spawn(path, argv, envp.slice.ptr, ws);
+        const status = relay.run(child.master, child.pid, sock, &out, t0) catch |err| {
+            relay.hangupAndReap(child.pid);
+            return err;
+        };
+        return status.code();
+    }
 
-    const status = relay.run(child.master, child.pid, sock, &out, t0) catch |err| {
+    // File transfers are passed through unrecorded: only `start` and `end` are sent.
+    const transfer = if (cmd) |s| meta.isFileTransfer(s) else false;
+    if (transfer) relay.flush(sock, &out);
+    const child = try spawnPiped(path, argv, envp.slice.ptr);
+    const status = relay.runPiped(child.pid, child.stdin, child.stdout, child.stderr, sock, if (transfer) null else &out, t0) catch |err| {
         relay.hangupAndReap(child.pid);
         return err;
     };
+    if (transfer) {
+        try out.addEnd(status.exit, status.signal, relay.monoMs() -| t0);
+        relay.flush(sock, &out);
+    }
     return status.code();
+}
+
+/// Forks `path` with pipes for stdin/stdout/stderr, in a new session (so `-pid` reaches it)
+/// with an empty signal mask. Our ends are non-blocking and CLOEXEC.
+fn spawnPiped(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) !struct { pid: posix.pid_t, stdin: posix.fd_t, stdout: posix.fd_t, stderr: posix.fd_t } {
+    var p: [3][2]c_int = undefined;
+    for (&p) |*q| if (c.pipe2(q, .{ .CLOEXEC = true }) != 0) return error.PipeFailed; // the observer exits on error, closing any made
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.setsid();
+        const empty = posix.sigemptyset();
+        posix.sigprocmask(c.SIG.SETMASK, &empty, null);
+        if (c.dup2(p[0][0], 0) < 0 or c.dup2(p[1][1], 1) < 0 or c.dup2(p[2][1], 2) < 0) c._exit(127);
+        _ = c.execve(path, argv, envp);
+        const msg = "armadillo-observer: cannot exec shell\n";
+        _ = c.write(2, msg, msg.len);
+        c._exit(127);
+    }
+    for ([_]c_int{ p[0][0], p[1][1], p[2][1] }) |fd| _ = c.close(fd);
+    const ours = [_]c_int{ p[0][1], p[1][0], p[2][0] };
+    for (ours) |fd| {
+        const fl = c.fcntl(fd, c.F.GETFL);
+        if (fl < 0 or c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true }))))) < 0) {
+            _ = c.kill(pid, .KILL);
+            _ = c.waitpid(pid, null, 0);
+            return error.PipeNonblockFailed;
+        }
+    }
+    return .{ .pid = pid, .stdin = ours[0], .stdout = ours[1], .stderr = ours[2] };
 }
 
 fn realMs() i64 {
