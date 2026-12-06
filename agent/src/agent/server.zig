@@ -42,24 +42,22 @@ fn writeAll(fd: c_int, bytes: []const u8) !void {
     }
 }
 
-/// Errors if something is listening on `path`; a missing or refusing socket is stale.
-fn refuseIfLive(path: []const u8) !void {
-    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
-    if (path.len >= addr.path.len) return error.NameTooLong;
-    @memcpy(addr.path[0..path.len], path);
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
-    if (fd < 0) return error.SocketFailed;
-    defer _ = c.close(fd);
-    const rc = c.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
-    // EAGAIN: listener exists with a full backlog.
-    if (rc == 0 or std.posix.errno(rc) == .AGAIN) {
-        log("another agent is listening on {s}", .{path});
+/// Takes an exclusive lock on `<path>.lock`, held (fd left open) for the process lifetime.
+/// Only the holder may unlink/bind/publish the socket, so two agents can never race on it.
+fn lockSocketPath(path: []const u8) !void {
+    var lb: [std.fs.max_path_bytes:0]u8 = undefined;
+    const lock = std.fmt.bufPrintSentinel(&lb, "{s}.lock", .{path}, 0) catch return error.NameTooLong;
+    const fd = c.open(lock.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    if (fd < 0) return error.LockFailed;
+    if (c.flock(fd, c.LOCK.EX | c.LOCK.NB) != 0) {
+        log("another agent owns {s}", .{path});
+        _ = c.close(fd);
         return error.AlreadyRunning;
     }
 }
 
 fn listenSocket(path: []const u8) !c_int {
-    try refuseIfLive(path);
+    try lockSocketPath(path);
     var pb: [std.fs.max_path_bytes:0]u8 = undefined;
     var tb: [std.fs.max_path_bytes:0]u8 = undefined;
     const final = try cstr(&pb, path);
@@ -105,13 +103,12 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
     const file = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
     if (file < 0) return error.SpoolOpenFailed;
     errdefer _ = c.close(file);
-    // (errdefers above only cover failure of append itself)
     try conns.append(gpa, .{ .fd = fd, .file = file, .sess = .init(gpa, sid, cred.uid, cred.pid) });
-    // Registered first: a failed handshake is cleaned up (closing fd and file) in one place.
+    // From here conns owns both descriptors; the errdefers above no longer apply (nothing below returns an error).
     writeAll(fd, "ok\n") catch |e| {
         closeConn(&conns.items[conns.items.len - 1]);
         _ = conns.pop();
-        return e;
+        if (e != error.BrokenPipe) log("accept: {s}", .{@errorName(e)});
     };
 }
 
@@ -121,8 +118,13 @@ fn closeConn(conn: *Conn) void {
     _ = c.close(conn.fd);
 }
 
-fn closeWith(conn: *Conn, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) void {
-    conn.sess.close(out, recvNow(tsb), reason) catch |e| log("session {s}: close: {s}", .{ conn.sess.sid, @errorName(e) });
+/// Writes the closing envelope; a failure is logged and reported (false), never propagated.
+fn closeWith(sess: *session.Session, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) bool {
+    sess.close(out, recvNow(tsb), reason) catch |e| {
+        log("session {s}: close: {s}", .{ sess.sid, @errorName(e) });
+        return false;
+    };
+    return true;
 }
 
 /// Reads and feeds one connection; returns true when it must be dropped.
@@ -138,16 +140,16 @@ fn serve(gpa: std.mem.Allocator, conn: *Conn) bool {
         if (e == .AGAIN or e == .INTR) return false;
         log("session {s}: read: {s}", .{ conn.sess.sid, @tagName(e) });
         drop = true;
-        closeWith(conn, &out.writer, &tsb, .disconnect);
+        _ = closeWith(&conn.sess, &out.writer, &tsb, .disconnect);
     } else if (n == 0) {
         drop = true;
-        closeWith(conn, &out.writer, &tsb, .disconnect);
+        _ = closeWith(&conn.sess, &out.writer, &tsb, .disconnect);
     } else {
         conn.sess.feed(buf[0..@intCast(n)], &out.writer, recvNow(&tsb)) catch |err| {
             drop = true;
             switch (err) {
                 // Invalid already wrote its `error` envelope; stop feeding and mark the end.
-                error.Invalid => closeWith(conn, &out.writer, &tsb, .invalid),
+                error.Invalid => _ = closeWith(&conn.sess, &out.writer, &tsb, .invalid),
                 else => log("session {s}: feed: {s}", .{ conn.sess.sid, @errorName(err) }),
             }
         };
@@ -189,11 +191,24 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
                 _ = conns.swapRemove(i);
             }
         }
-        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, opts) catch |e| if (e != error.BrokenPipe) log("accept: {s}", .{@errorName(e)});
+        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, opts) catch |e| log("accept: {s}", .{@errorName(e)});
     }
 }
 
 test "options_defaults" {
     const o: Options = .{ .socket_path = "s", .spool_dir = "d" };
     try std.testing.expectEqual(@as(u16, 64), o.max_conns);
+}
+
+test "close_failure_is_reported_and_next_close_works" {
+    var sess: session.Session = .init(std.testing.allocator, "0123456789abcdef0123456789abcdef".*, 1, 2);
+    defer sess.deinit();
+    var tiny: [8]u8 = undefined;
+    var small: std.Io.Writer = .fixed(&tiny);
+    var ts: [24]u8 = undefined;
+    try std.testing.expect(!closeWith(&sess, &small, &ts, .disconnect));
+    var big: [512]u8 = undefined;
+    var ok: std.Io.Writer = .fixed(&big);
+    try std.testing.expect(closeWith(&sess, &ok, &ts, .disconnect));
+    try std.testing.expect(std.mem.indexOf(u8, ok.buffered(), "abnormal_end") != null);
 }

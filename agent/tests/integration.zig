@@ -109,21 +109,64 @@ fn spawnAgent(a: std.mem.Allocator, sock: []const u8, spool: []const u8) !std.pr
     return std.process.spawn(testing.io, .{ .argv = &.{ p.agent, "--socket", sock, "--spool", spool }, .stderr = .ignore });
 }
 
+fn expectRefused(child: *std.process.Child) !void {
+    const term = try child.wait(testing.io);
+    try testing.expect(term != .exited or term.exited != 0);
+}
+
 test "agent_refuses_second_instance_on_live_socket" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var ag = try harness.Agent.start(testing.allocator, "twice", &.{});
     defer ag.stop();
+    const spool_b = try std.fmt.allocPrint(a, "{s}-b", .{ag.spool});
+    defer std.Io.Dir.cwd().deleteTree(testing.io, spool_b) catch {};
 
-    var b = try spawnAgent(a, ag.socketPath(), try std.fmt.allocPrint(a, "{s}-b", .{ag.spool}));
-    const term = try b.wait(testing.io);
-    try testing.expect(term != .exited or term.exited != 0);
-    std.Io.Dir.cwd().deleteTree(testing.io, try std.fmt.allocPrint(a, "{s}-b", .{ag.spool})) catch {};
+    // sequential, then three more launched back-to-back
+    var kids: [4]std.process.Child = undefined;
+    for (&kids) |*k| k.* = try spawnAgent(a, ag.socketPath(), spool_b);
+    for (&kids) |*k| try expectRefused(k);
 
     const fd = try harness.connectRaw(ag.socketPath());
-    defer _ = c.close(fd);
     try readOk(fd);
+    _ = c.close(fd);
+    // only the one real connection produced a spool file
+    try testing.expectEqual(@as(usize, 1), (try ag.waitLines(a, 1)).len);
+}
+
+test "agent_simultaneous_starts_leave_exactly_one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try harness.itPaths(a);
+    const io = testing.io;
+    try std.Io.Dir.cwd().createDirPath(io, p.dir);
+    const sock = try std.fmt.allocPrint(a, "{s}/race.sock", .{p.dir});
+    const spool = try std.fmt.allocPrint(a, "{s}/race-spool", .{p.dir});
+    defer std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    var kids: [4]std.process.Child = undefined;
+    for (&kids) |*k| k.* = try spawnAgent(a, sock, spool);
+    // losers exit quickly; wait until exactly one is left running
+    var alive: usize = 0;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        alive = 0;
+        for (&kids) |*k| if (k.id) |pid| {
+            var st: c_int = 0;
+            const r = c.waitpid(pid, &st, 1); // WNOHANG
+            if (r == 0) alive += 1 else k.id = null;
+        };
+        if (alive == 1) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expectEqual(@as(usize, 1), alive);
+    for (&kids) |*k| if (k.id) |pid| {
+        _ = c.kill(pid, @fromBackingInt(@intCast(15)));
+        _ = c.waitpid(pid, null, 0);
+        k.id = null;
+    };
 }
 
 test "agent_refuses_permissive_spool_dir" {
