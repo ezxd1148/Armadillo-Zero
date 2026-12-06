@@ -1,0 +1,20 @@
+[Unit]
+Description=Armadillo Zero agent: validates observer records and writes the session spool
+Documentation=file:///usr/share/doc/armadillo-zero/README.md
+After=network.target
+
+[Service]
+User=armadillo
+ExecStart=/usr/local/bin/armadillo-agent --socket /run/armadillo/observer.sock --spool /var/lib/armadillo/sessions
+Restart=always
+RuntimeDirectory=armadillo
+RuntimeDirectoryMode=0755
+StateDirectory=armadillo
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
