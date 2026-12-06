@@ -342,8 +342,13 @@ test "observer_ctrl_c_reaches_foreground_program" {
     var ob = try openSession(a, &ag);
     defer ob.deinit();
 
-    try ob.send("echo st'art'; sleep 100\r");
-    try ob.expect("start", 5000);
+    try ob.send("echo p'id'-$$\r");
+    try ob.expect("pid-", 5000);
+    const at = ob.pos;
+    try ob.expect("\r\n", 5000);
+    const shell = try std.fmt.parseInt(std.posix.pid_t, ob.transcript.items[at .. ob.pos - 2], 10);
+    try ob.send("sleep 100\r");
+    try harness.waitForegroundChild(shell, "sleep", 2000);
     try ob.send("\x03");
     try ob.send("echo after-'int'\r");
     try ob.expect("after-int", 5000);

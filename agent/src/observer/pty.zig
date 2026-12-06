@@ -39,22 +39,69 @@ pub fn setWinsize(fd: posix.fd_t, ws: posix.winsize) void {
     _ = ioctl(fd, c.T.IOCSWINSZ, &ws);
 }
 
-/// Puts `fd` in raw mode; returns the previous settings for `restore`.
+/// Puts `fd` in raw mode; returns the previous settings for `restore`. On error the
+/// terminal is left as it was.
 pub fn makeRaw(fd: posix.fd_t) !posix.termios {
+    return makeRawWith(fd, posix.tcgetattr);
+}
+
+/// `readback` is only swapped out by tests, to fail the verify step on a real PTY.
+fn makeRawWith(fd: posix.fd_t, comptime readback: fn (posix.fd_t) posix.TermiosGetError!posix.termios) !posix.termios {
     const old = try posix.tcgetattr(fd);
     var raw = old;
     cfmakeraw(&raw);
     // TCSANOW keeps typeahead (TCSAFLUSH would discard it).
     try posix.tcsetattr(fd, .NOW, raw);
+    errdefer restore(fd, old);
     // tcsetattr succeeds if any change applied; confirm echo, line editing and signals are off.
-    const now = try posix.tcgetattr(fd);
-    if (now.lflag.ECHO or now.lflag.ICANON or now.lflag.ISIG) {
-        restore(fd, old);
-        return error.RawModeIncomplete;
-    }
+    const now = try readback(fd);
+    if (now.lflag.ECHO or now.lflag.ICANON or now.lflag.ISIG) return error.RawModeIncomplete;
     return old;
 }
 
 pub fn restore(fd: posix.fd_t, t: posix.termios) void {
     posix.tcsetattr(fd, .NOW, t) catch {};
+}
+
+extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const posix.termios, winp: ?*const posix.winsize) c_int;
+
+fn testPty() ![2]c_int {
+    var m: c_int = -1;
+    var s: c_int = -1;
+    if (openpty(&m, &s, null, null, null) != 0) return error.OpenptyFailed;
+    return .{ m, s };
+}
+
+fn failingReadback(_: posix.fd_t) posix.TermiosGetError!posix.termios {
+    return error.Unexpected;
+}
+
+fn cookedReadback(fd: posix.fd_t) posix.TermiosGetError!posix.termios {
+    var t = try posix.tcgetattr(fd);
+    t.lflag.ECHO = true;
+    return t;
+}
+
+test "pty: makeRaw sets raw mode" {
+    const p = try testPty();
+    defer for (p) |fd| {
+        _ = c.close(fd);
+    };
+    const old = try makeRaw(p[1]);
+    try std.testing.expect(old.lflag.ECHO);
+    const now = try posix.tcgetattr(p[1]);
+    try std.testing.expect(!now.lflag.ECHO and !now.lflag.ICANON and !now.lflag.ISIG);
+}
+
+test "pty: makeRaw restores when readback fails or shows cooked mode" {
+    const p = try testPty();
+    defer for (p) |fd| {
+        _ = c.close(fd);
+    };
+    const before = try posix.tcgetattr(p[1]);
+    try std.testing.expect(before.lflag.ECHO and before.lflag.ICANON and before.lflag.ISIG);
+    try std.testing.expectError(error.Unexpected, makeRawWith(p[1], failingReadback));
+    try std.testing.expectEqual(before, try posix.tcgetattr(p[1]));
+    try std.testing.expectError(error.RawModeIncomplete, makeRawWith(p[1], cookedReadback));
+    try std.testing.expectEqual(before, try posix.tcgetattr(p[1]));
 }

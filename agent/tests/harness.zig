@@ -219,6 +219,33 @@ pub fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
+/// Polls up to `timeout_ms` until a child of `parent` named `name` leads its terminal's
+/// foreground process group (`/proc/<pid>/stat`: pgrp == tpgid).
+pub fn waitForegroundChild(parent: std.posix.pid_t, name: []const u8, timeout_ms: u32) !void {
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const deadline = nowMs() + timeout_ms;
+    var path: [64]u8 = undefined;
+    var kids_buf: [4096]u8 = undefined;
+    var stat_buf: [1024]u8 = undefined;
+    while (nowMs() < deadline) : (sleepMs(10)) {
+        const kids = cwd.readFile(io, try std.fmt.bufPrint(&path, "/proc/{d}/task/{d}/children", .{ parent, parent }), &kids_buf) catch continue;
+        var it = std.mem.tokenizeScalar(u8, kids, ' ');
+        while (it.next()) |kid| {
+            const stat = cwd.readFile(io, try std.fmt.bufPrint(&path, "/proc/{s}/stat", .{kid}), &stat_buf) catch continue;
+            const open = std.mem.indexOfScalar(u8, stat, '(') orelse continue;
+            const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+            if (!std.mem.eql(u8, stat[open + 1 .. close], name)) continue;
+            // after "(comm) ": state ppid pgrp session tty_nr tpgid
+            var f = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
+            var fields: [6][]const u8 = undefined;
+            for (&fields) |*x| x.* = f.next() orelse "";
+            if (fields[2].len > 0 and std.mem.eql(u8, fields[2], fields[5])) return;
+        }
+    }
+    return error.Timeout;
+}
+
 /// Writes `<it_dir>/observer.conf`, the config `observer-it` reads.
 pub fn writeConfig(socket_path: []const u8, shell: []const u8) !void {
     const io = std.testing.io;
