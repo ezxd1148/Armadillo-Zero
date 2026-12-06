@@ -262,6 +262,24 @@ fn lastRec(lines: []const std.json.Value) !std.json.ObjectMap {
     return rec(lines[lines.len - 1]) orelse error.LastNotRecord;
 }
 
+/// The inner shell's pid, from `echo pid-$$`.
+fn shellPid(ob: *harness.Observer) !std.posix.pid_t {
+    try ob.send("echo p'id'-$$\r");
+    try ob.expect("pid-", 5000);
+    const at = ob.pos;
+    try ob.expect("\r\n", 5000);
+    return std.fmt.parseInt(std.posix.pid_t, ob.transcript.items[at .. ob.pos - 2], 10);
+}
+
+/// The session ended because the shell was hung up (R5: killed by SIGHUP, or exit 129).
+fn expectHupEnd(lines: []const std.json.Value) !void {
+    const end = try lastRec(lines);
+    try testing.expectEqualStrings("end", end.get("type").?.string);
+    const sig = end.get("signal").?;
+    const exit = end.get("exit").?;
+    try testing.expect((sig == .integer and sig.integer == 1) or (exit == .integer and exit.integer == 129));
+}
+
 test "observer_echoed_command_recorded" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -342,11 +360,7 @@ test "observer_ctrl_c_reaches_foreground_program" {
     var ob = try openSession(a, &ag);
     defer ob.deinit();
 
-    try ob.send("echo p'id'-$$\r");
-    try ob.expect("pid-", 5000);
-    const at = ob.pos;
-    try ob.expect("\r\n", 5000);
-    const shell = try std.fmt.parseInt(std.posix.pid_t, ob.transcript.items[at .. ob.pos - 2], 10);
+    const shell = try shellPid(&ob);
     try ob.send("sleep 100\r");
     try harness.waitForegroundChild(shell, "sleep", 2000);
     try ob.send("\x03");
@@ -401,7 +415,7 @@ test "observer_large_output_not_lost" {
     }
 }
 
-test "observer_resize_recorded" {
+test "observer_resize_recorded_and_seen_by_child" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -491,4 +505,136 @@ test "observer_connect_bounded_when_backlog_full" {
     try ob.expect("Armadillo Zero recorder unavailable; login refused", 3500);
     try testing.expectEqual(@as(u8, 1), try ob.wait(1000));
     try testing.expect(harness.nowMs() - t0 < 3000);
+}
+
+test "observer_refuses_ssh_login_when_agent_down" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(testing.io, p.dir);
+    const sock = try std.fmt.allocPrint(a, "{s}/nobody.sock", .{p.dir});
+    std.Io.Dir.deleteFileAbsolute(testing.io, sock) catch {};
+    try harness.writeConfig(sock, "/bin/bash");
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{.{ "SSH_CONNECTION", "10.0.2.2 51544 10.0.2.15 22" }}), ws80x24);
+    defer ob.deinit();
+    try ob.expect("Armadillo Zero recorder unavailable; login refused\r\n", 3000);
+    try testing.expectEqual(@as(u8, 1), try ob.wait(1000));
+    try testing.expect(std.mem.indexOf(u8, ob.transcript.items, "az$") == null);
+}
+
+test "observer_hangup_ends_session_cleanly" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-hup", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    const shell = try shellPid(&ob);
+    ob.hangup();
+    const t0 = harness.nowMs();
+    while (c.kill(shell, @fromBackingInt(@intCast(0))) == 0) {
+        if (harness.nowMs() - t0 > 2000) return error.ShellStillAlive;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expectEqual(@as(u8, 129), try ob.wait(3000));
+    try expectHupEnd(try ag.waitEnd(a));
+}
+
+test "observer_sigterm_ends_session_and_restores_terminal" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-term", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    const shell = try shellPid(&ob);
+    ob.kill(15);
+    try testing.expectEqual(@as(u8, 129), try ob.wait(3000));
+    try testing.expect(c.kill(shell, @fromBackingInt(@intCast(0))) != 0);
+    try expectHupEnd(try ag.waitEnd(a));
+    // The master reports the slave's termios: raw mode was undone before exit.
+    try testing.expect((try std.posix.tcgetattr(ob.master)).lflag.ECHO);
+}
+
+test "observer_killed_observer_leaves_abnormal_end" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-kill", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("echo ready-'az'\r");
+    try ob.expect("ready-az", 5000);
+    ob.kill(9);
+    try testing.expectEqual(@as(u8, 137), try ob.wait(3000));
+    const lines = try ag.waitEnd(a);
+    const ev = (lines[lines.len - 1].object.get("agent") orelse return error.NotAgentEvent).object;
+    try testing.expectEqualStrings("abnormal_end", ev.get("type").?.string);
+    try testing.expectEqualStrings("disconnect", ev.get("reason").?.string);
+}
+
+test "observer_rc_file_exec_still_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-rc", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    const env = try sessionEnv(a, &.{});
+    const p = try harness.itPaths(a);
+    const profile = try std.fmt.allocPrint(a, "{s}/home/.bash_profile", .{p.dir});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = profile, .data = "exec /bin/sh\n" });
+    var ob = try harness.Observer.start(testing.allocator, &.{}, env, ws80x24);
+    defer ob.deinit();
+
+    try ob.send("echo inside-'sh'\r");
+    try ob.expect("inside-sh", 5000);
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "inside-sh") != null);
+}
+
+test "observer_src_recorded_from_ssh_connection" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-src", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{.{ "SSH_CONNECTION", "10.0.2.2 51544 10.0.2.15 22" }}), ws80x24);
+    defer ob.deinit();
+
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+    const start = rec((try ag.waitEnd(a))[0]).?;
+    try testing.expectEqualStrings("start", start.get("type").?.string);
+    try testing.expectEqualStrings("10.0.2.2:51544", start.get("src").?.string);
+}
+
+test "observer_hangup_escalates_to_sigkill" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-hupkill", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+
+    try ob.send("trap '' HUP\r");
+    const shell = try shellPid(&ob);
+    ob.hangup();
+    try testing.expectEqual(@as(u8, 137), try ob.wait(4000));
+    try testing.expect(c.kill(shell, @fromBackingInt(@intCast(0))) != 0);
+    const end = try lastRec(try ag.waitEnd(a));
+    try testing.expectEqualStrings("end", end.get("type").?.string);
+    try testing.expectEqual(@as(i64, 9), end.get("signal").?.integer);
 }

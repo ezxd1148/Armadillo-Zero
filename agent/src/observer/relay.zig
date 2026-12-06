@@ -26,7 +26,29 @@ pub fn signalMask() posix.sigset_t {
     var s = posix.sigemptyset();
     posix.sigaddset(&s, .CHLD);
     posix.sigaddset(&s, .WINCH);
+    posix.sigaddset(&s, .HUP);
+    posix.sigaddset(&s, .TERM);
     return s;
+}
+
+/// SIGHUP to the shell's process group (the shell forwards it to its jobs), escalated to
+/// SIGKILL after `kill_after_ms`; reaps the shell and returns its real status.
+pub fn hangup(child: posix.pid_t) ExitStatus {
+    _ = c.kill(-child, .HUP);
+    const deadline = monoMs() + kill_after_ms;
+    var st: c_int = 0;
+    while (true) {
+        const r = c.waitpid(child, &st, c.W.NOHANG);
+        if (r == child) break;
+        if (r < 0 and posix.errno(r) != .INTR) break;
+        if (monoMs() >= deadline) {
+            _ = c.kill(-child, .KILL);
+            _ = c.waitpid(child, &st, 0);
+            break;
+        }
+        _ = c.poll(undefined, 0, 10);
+    }
+    return .fromWait(st);
 }
 
 pub fn monoMs() u64 {
@@ -39,6 +61,8 @@ pub fn monoMs() u64 {
 const quiet_ms = 100;
 /// Hard cap on that drain: a background job holding the PTY must not keep the session open.
 const drain_cap_ms = 2000;
+/// A shell that ignores SIGHUP gets SIGKILL this long after it.
+const kill_after_ms = 2000;
 /// Final blocking flush of the record queue to the agent.
 const flush_cap_ms = 2000;
 
@@ -88,11 +112,18 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
 
         if (fds[3].revents != 0) {
             var si: linux.signalfd_siginfo = undefined;
+            var hup = false;
             while (c.read(sfd, @ptrCast(&si), @sizeOf(linux.signalfd_siginfo)) > 0) {
                 if (si.signo == @backingInt(posix.SIG.WINCH)) if (pty.getWinsize(0)) |ws| {
                     pty.setWinsize(master, ws);
                     try out.addResize(ws.col, ws.row, now);
                 };
+                if (si.signo == @backingInt(posix.SIG.HUP) or si.signo == @backingInt(posix.SIG.TERM)) hup = true;
+            }
+            if (hup and status == null) {
+                status = hangup(child);
+                exited_at = now;
+                last_read = now;
             }
             if (status == null) {
                 var st: c_int = 0;
@@ -110,7 +141,12 @@ pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBu
                 pend_off = 0;
                 pend_len = @intCast(n);
             } else if (n == 0 or posix.errno(n) != .INTR and posix.errno(n) != .AGAIN) {
-                stdin_open = false; // shortcut: outer hangup handling is Task 7
+                stdin_open = false; // outer terminal hung up (EOF/EIO)
+                if (status == null) {
+                    status = hangup(child);
+                    exited_at = now;
+                    last_read = now;
+                }
             }
         }
 

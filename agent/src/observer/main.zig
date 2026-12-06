@@ -34,6 +34,11 @@ fn run(init: std.process.Init) !u8 {
         .command => return error.CommandModeUnsupported, // shortcut: `-c` lands in a later task
     }
 
+    // Blocked from here on so a SIGHUP/SIGTERM can never leave the terminal raw; the relay
+    // reads them from its signalfd.
+    const mask = relay.signalMask();
+    posix.sigprocmask(c.SIG.BLOCK, &mask, null);
+
     const sock = connectAgent(cfg.socket) catch {
         _ = c.write(2, refused, refused.len);
         return 1;
@@ -73,13 +78,10 @@ fn run(init: std.process.Init) !u8 {
     const argv0 = try std.fmt.allocPrintSentinel(arena, "-{s}", .{std.fs.path.basename(cfg.shell)}, 0);
     const argv = [_:null]?[*:0]const u8{argv0};
 
-    const mask = relay.signalMask();
-    posix.sigprocmask(c.SIG.BLOCK, &mask, null);
     const child = try pty.spawn(path, &argv, envp.slice.ptr, ws);
 
     const status = relay.run(child.master, child.pid, sock, &out, t0) catch |err| {
-        _ = c.kill(child.pid, .HUP);
-        _ = c.waitpid(child.pid, null, 0);
+        _ = relay.hangup(child.pid);
         return err;
     };
     return status.code();
