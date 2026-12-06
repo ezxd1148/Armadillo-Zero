@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const it_opts = b.addOptions();
+    // it_observer/it_agent may be relative (default prefix); tests/integration.zig resolves them.
     it_opts.addOptionPathUntracked("it_observer", b.graph.path(.install_bin, "observer-it"));
     it_opts.addOptionPathUntracked("it_agent", b.graph.path(.install_bin, "armadillo-agent"));
     it_opts.addOption([]const u8, "it_dir", it_dir);
