@@ -20,7 +20,12 @@ pub fn spawn(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:n
         c._exit(127);
     }
     const fl = c.fcntl(master, c.F.GETFL);
-    _ = c.fcntl(master, c.F.SETFL, fl | @as(c_int, @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })))));
+    if (fl < 0 or c.fcntl(master, c.F.SETFL, fl | @as(c_int, @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true }))))) < 0) {
+        _ = c.close(master);
+        _ = c.kill(pid, .KILL);
+        _ = c.waitpid(pid, null, 0);
+        return error.MasterNonblockFailed;
+    }
     return .{ .pid = pid, .master = master };
 }
 
@@ -41,6 +46,12 @@ pub fn makeRaw(fd: posix.fd_t) !posix.termios {
     cfmakeraw(&raw);
     // TCSANOW keeps typeahead (TCSAFLUSH would discard it).
     try posix.tcsetattr(fd, .NOW, raw);
+    // tcsetattr succeeds if any change applied; confirm echo, line editing and signals are off.
+    const now = try posix.tcgetattr(fd);
+    if (now.lflag.ECHO or now.lflag.ICANON or now.lflag.ISIG) {
+        restore(fd, old);
+        return error.RawModeIncomplete;
+    }
     return old;
 }
 

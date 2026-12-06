@@ -12,6 +12,7 @@ const c = std.c;
 const linux = std.os.linux;
 
 const refused = "Armadillo Zero recorder unavailable; login refused\n";
+const raw_failed = "armadillo-observer: cannot set terminal raw mode; login refused\n";
 
 pub fn main(init: std.process.Init) u8 {
     return run(init) catch |err| {
@@ -39,8 +40,16 @@ fn run(init: std.process.Init) !u8 {
     };
     defer _ = c.close(sock);
 
-    const t0 = relay.monoMs();
+    // Raw mode is a precondition: a cooked outer terminal would echo hidden input and eat Ctrl-C.
+    // Closing the socket without `end` makes the agent record abnormal_end.
     const tty = c.isatty(0) == 1;
+    const saved: ?posix.termios = if (tty) pty.makeRaw(0) catch {
+        _ = c.write(2, raw_failed, raw_failed.len);
+        return 1;
+    } else null;
+    defer if (saved) |t| pty.restore(0, t);
+
+    const t0 = relay.monoMs();
     const ws: ?posix.winsize = if (tty) pty.getWinsize(0) else null;
     var ubuf: [16]u8 = undefined;
     const user: []const u8 = if (c.getpwuid(c.getuid())) |pw| std.mem.span(pw.name.?) else try std.fmt.bufPrint(&ubuf, "{d}", .{c.getuid()});
@@ -68,9 +77,6 @@ fn run(init: std.process.Init) !u8 {
     posix.sigprocmask(c.SIG.BLOCK, &mask, null);
     const child = try pty.spawn(path, &argv, envp.slice.ptr, ws);
 
-    const saved: ?posix.termios = if (tty) pty.makeRaw(0) catch null else null;
-    defer if (saved) |t| pty.restore(0, t);
-
     const status = relay.run(child.master, child.pid, sock, &out, t0) catch |err| {
         _ = c.kill(child.pid, .HUP);
         _ = c.waitpid(child.pid, null, 0);
@@ -85,24 +91,29 @@ fn realMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
 }
 
-/// Connects (CLOEXEC) and waits up to 2 s for the agent's `ok\n`.
+/// Connects (nonblocking, CLOEXEC) and waits for the agent's `ok\n`; one 2 s deadline covers both.
 fn connectAgent(path: []const u8) !posix.fd_t {
+    const deadline = relay.monoMs() + 2000;
     var addr: linux.sockaddr.un = .{ .path = @splat(0) };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
     if (fd < 0) return error.SocketFailed;
     errdefer _ = c.close(fd);
-    if (c.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)) != 0) return error.ConnectFailed;
+    // A nonblocking AF_UNIX connect fails with EAGAIN (not EINPROGRESS) while the backlog is full.
+    while (c.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)) != 0) {
+        if (posix.errno(-1) != .AGAIN or relay.monoMs() >= deadline) return error.ConnectFailed;
+        _ = c.poll(undefined, 0, 10);
+    }
     var got: [3]u8 = undefined;
     var n: usize = 0;
-    const deadline = relay.monoMs() + 2000;
     while (n < got.len) {
         const now = relay.monoMs();
         if (now >= deadline) return error.NoHandshake;
         var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
         if (c.poll(&pfd, 1, @intCast(deadline - now)) <= 0) continue;
         const r = c.read(fd, got[n..].ptr, got.len - n);
+        if (r < 0 and posix.errno(r) == .AGAIN) continue;
         if (r <= 0) return error.NoHandshake;
         n += @intCast(r);
     }

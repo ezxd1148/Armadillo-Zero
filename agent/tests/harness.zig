@@ -213,7 +213,7 @@ pub fn decodedOutput(gpa: Allocator, lines: []const std.json.Value) ![]u8 {
 extern "c" fn forkpty(amaster: *c_int, name: ?[*]u8, termp: ?*const std.posix.termios, winp: ?*const std.posix.winsize) std.posix.pid_t;
 extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
 
-fn nowMs() i64 {
+pub fn nowMs() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, 1_000_000);
@@ -239,6 +239,17 @@ pub const Observer = struct {
     /// `args` is the full argv; empty means `{"-armadillo-observer"}` (a login). `env` is the
     /// complete environment.
     pub fn start(gpa: Allocator, args: []const []const u8, env: []const [2][]const u8, ws: std.posix.winsize) !Observer {
+        return spawnOn(gpa, args, env, ws, false);
+    }
+
+    /// Like `start` (login), but the observer runs in an orphaned background process group of
+    /// its controlling PTY, where tcsetattr fails with EIO. `pid` is then the session leader (a
+    /// `sleep`), not the observer: use `expect` and the spool, not `wait`.
+    pub fn startOrphaned(gpa: Allocator, env: []const [2][]const u8, ws: std.posix.winsize) !Observer {
+        return spawnOn(gpa, &.{}, env, ws, true);
+    }
+
+    fn spawnOn(gpa: Allocator, args: []const []const u8, env: []const [2][]const u8, ws: std.posix.winsize, orphan: bool) !Observer {
         const p = try itPaths(gpa);
         defer for ([_][]const u8{ p.observer, p.agent, p.dir }) |s| gpa.free(s);
         var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -255,10 +266,32 @@ pub const Observer = struct {
         const pid = forkpty(&m, null, null, &w);
         if (pid < 0) return error.ForkptyFailed;
         if (pid == 0) {
+            if (orphan) orphanThenExec(path, argv, envp);
             _ = std.c.execve(path, argv, envp);
             std.c._exit(127);
         }
         return .{ .gpa = gpa, .pid = pid, .master = m };
+    }
+
+    /// Runs in the forkpty child (session leader). The observer becomes a grandchild in its own
+    /// process group whose parent has exited (orphaned, in the background of this PTY); the
+    /// leader stays alive as `sleep` so the PTY keeps its session.
+    fn orphanThenExec(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
+        const mid = std.c.fork();
+        if (mid == 0) {
+            const parent = std.c.getpid();
+            if (std.c.fork() == 0) {
+                _ = std.c.setpgid(0, 0);
+                const ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                while (std.c.getppid() == parent) _ = std.c.nanosleep(&ts, null);
+                _ = std.c.execve(path, argv, envp);
+            }
+            std.c._exit(0);
+        }
+        _ = std.c.waitpid(mid, null, 0);
+        const sleep_argv = [_:null]?[*:0]const u8{ "sleep", "60" };
+        _ = std.c.execve("/bin/sleep", &sleep_argv, envp);
+        std.c._exit(127);
     }
 
     /// SIGKILL if still running, reap, close the master.
@@ -281,7 +314,7 @@ pub const Observer = struct {
     }
 
     /// Appends whatever the master yields within `timeout_ms`; false on EOF/EIO.
-    fn pump(self: *Observer, timeout_ms: i32) !bool {
+    pub fn pump(self: *Observer, timeout_ms: i32) !bool {
         if (self.master < 0) return false;
         var pfd = [1]std.c.pollfd{.{ .fd = self.master, .events = std.c.POLL.IN, .revents = 0 }};
         if (std.c.poll(&pfd, 1, timeout_ms) <= 0) return true;

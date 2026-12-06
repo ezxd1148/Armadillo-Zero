@@ -236,15 +236,21 @@ test "agent_survives_per_connection_failure" {
 
 // ---- observer: PTY relay ----
 
+const ws80x24: std.posix.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+
 /// Agent `name` + observer login session running /bin/bash with an empty HOME.
 fn openSession(a: std.mem.Allocator, ag: *harness.Agent) !harness.Observer {
     try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    return harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{}), ws80x24);
+}
+
+fn sessionEnv(a: std.mem.Allocator, extra: []const [2][]const u8) ![]const [2][]const u8 {
     const p = try harness.itPaths(a);
     const home = try std.fmt.allocPrint(a, "{s}/home", .{p.dir});
     std.Io.Dir.cwd().deleteTree(testing.io, home) catch {};
     try std.Io.Dir.cwd().createDirPath(testing.io, home);
-    const env = [_][2][]const u8{ .{ "PS1", "az$ " }, .{ "HOME", home }, .{ "TERM", "xterm" }, .{ "PATH", "/usr/local/bin:/usr/bin:/bin" } };
-    return harness.Observer.start(testing.allocator, &.{}, &env, .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 });
+    const base = [_][2][]const u8{ .{ "PS1", "az$ " }, .{ "HOME", home }, .{ "TERM", "xterm" }, .{ "PATH", "/usr/local/bin:/usr/bin:/bin" } };
+    return std.mem.concat(a, [2][]const u8, &.{ &base, extra });
 }
 
 fn rec(line: std.json.Value) ?std.json.ObjectMap {
@@ -336,8 +342,8 @@ test "observer_ctrl_c_reaches_foreground_program" {
     var ob = try openSession(a, &ag);
     defer ob.deinit();
 
-    try ob.send("sleep 100\r");
-    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    try ob.send("echo st'art'; sleep 100\r");
+    try ob.expect("start", 5000);
     try ob.send("\x03");
     try ob.send("echo after-'int'\r");
     try ob.expect("after-int", 5000);
@@ -416,4 +422,68 @@ test "observer_resize_recorded" {
         try testing.expectEqual(@as(i64, 30), r.get("rows").?.integer);
         break;
     } else return error.NoResizeRecord;
+}
+
+test "observer_refuses_when_raw_mode_fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-raw", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    var ob = try harness.Observer.startOrphaned(testing.allocator, try sessionEnv(a, &.{}), ws80x24);
+    defer ob.deinit();
+
+    try ob.expect("cannot set terminal raw mode; login refused", 5000);
+    // Connected (spool file exists) but closed without `start`/`end`: abnormal_end only.
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqualStrings("abnormal_end", lines[0].object.get("agent").?.object.get("type").?.string);
+    // No shell was spawned.
+    _ = try ob.pump(300);
+    try testing.expect(std.mem.indexOf(u8, ob.transcript.items, "az$") == null);
+}
+
+test "observer_connect_bounded_when_backlog_full" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(io, p.dir);
+    const sock = try std.fmt.allocPrint(a, "{s}/full.sock", .{p.dir});
+    std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+
+    // A listener that never accepts, its backlog filled by nonblocking connects.
+    var addr: std.os.linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..sock.len], sock);
+    const lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+    try testing.expect(lfd >= 0);
+    defer _ = c.close(lfd);
+    try testing.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un)));
+    try testing.expectEqual(@as(c_int, 0), c.listen(lfd, 0));
+    var fills: [8]c_int = undefined;
+    var filled: usize = 0;
+    defer for (fills[0..filled]) |f| {
+        _ = c.close(f);
+    };
+    while (filled < fills.len) {
+        const f = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
+        if (c.connect(f, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un)) != 0) {
+            _ = c.close(f);
+            break;
+        }
+        fills[filled] = f;
+        filled += 1;
+    }
+    try testing.expect(filled < fills.len); // the backlog really is full
+
+    try harness.writeConfig(sock, "/bin/bash");
+    const t0 = harness.nowMs();
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{.{ "SSH_CONNECTION", "10.0.2.2 51544 10.0.2.15 22" }}), ws80x24);
+    defer ob.deinit();
+    try ob.expect("Armadillo Zero recorder unavailable; login refused", 3500);
+    try testing.expectEqual(@as(u8, 1), try ob.wait(1000));
+    try testing.expect(harness.nowMs() - t0 < 3000);
 }
