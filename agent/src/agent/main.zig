@@ -1,7 +1,7 @@
 const std = @import("std");
 const server = @import("server.zig");
 
-const usage = "usage: armadillo-agent [--socket PATH] [--spool DIR] [--min-free BYTES]\n";
+const usage = "usage: armadillo-agent [--socket PATH] [--spool DIR] [--min-free BYTES] [--max-conns N]\n";
 
 pub fn main(init: std.process.Init) !void {
     var opts: server.Options = .{
@@ -18,6 +18,8 @@ pub fn main(init: std.process.Init) !void {
             opts.spool_dir = val;
         } else if (std.mem.eql(u8, arg, "--min-free")) {
             opts.min_free_bytes = std.fmt.parseInt(u64, val, 10) catch return fail(arg);
+        } else if (std.mem.eql(u8, arg, "--max-conns")) {
+            opts.max_conns = std.fmt.parseInt(u16, val, 10) catch return fail(arg);
         } else return fail(arg);
     }
     try server.run(init.gpa, opts);

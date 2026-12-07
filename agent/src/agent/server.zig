@@ -9,7 +9,7 @@ pub const Options = struct {
     socket_path: []const u8,
     spool_dir: []const u8,
     max_conns: u16 = 64,
-    /// Accepted for the CLI; low-disk handling is not implemented yet.
+    /// New connections are refused while the spool filesystem has less free space.
     min_free_bytes: u64 = 64 * 1024 * 1024,
 };
 
@@ -17,7 +17,87 @@ const Conn = struct {
     fd: c_int,
     file: c_int,
     sess: session.Session,
+    dirty: bool = false,
+    last_sync: i64 = 0,
 };
+
+fn nowMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+fn syncConn(conn: *Conn, now: i64) void {
+    if (c.fsync(conn.file) != 0) log("session {s}: fsync failed", .{conn.sess.sid});
+    conn.dirty = false;
+    conn.last_sync = now;
+}
+
+const Statvfs = extern struct { bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64, rest: [16]u64 };
+extern "c" fn statvfs(path: [*:0]const u8, buf: *Statvfs) c_int;
+extern "c" fn readdir(dir: *c.DIR) ?*c.dirent;
+
+/// Free bytes available to unprivileged writers; null if statvfs fails.
+fn freeBytes(dir: [:0]const u8) ?u64 {
+    var sv: Statvfs = undefined;
+    if (statvfs(dir.ptr, &sv) != 0) return null;
+    return std.math.mul(u64, sv.bavail, sv.frsize) catch std.math.maxInt(u64);
+}
+
+const Last = struct {
+    sid: []const u8,
+    uid: u32,
+    pid: i32,
+    rec: ?struct { type: []const u8 } = null,
+    agent: ?struct { type: []const u8 } = null,
+};
+
+/// Appends `abnormal_end` (agent_restart) to one spool file unless its last envelope already closed it.
+/// shortcut: only the last 128 KiB is inspected and an empty file (no envelope to copy ids from)
+/// is left alone; upgrade if envelopes can exceed that or empty files must be marked.
+fn markIfOpen(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !void {
+    var pb: [std.fs.max_path_bytes:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pb, "{s}/{s}", .{ dir, name }, 0) catch return error.NameTooLong;
+    const fd = c.open(path.ptr, .{ .ACCMODE = .RDWR, .APPEND = true, .CLOEXEC = true });
+    if (fd < 0) return error.SpoolOpenFailed;
+    defer _ = c.close(fd);
+    var tail: [128 * 1024]u8 = undefined;
+    const end = c.lseek(fd, 0, c.SEEK.END);
+    if (end <= 0) return;
+    const start: i64 = @max(0, end - tail.len);
+    const n = c.pread(fd, &tail, tail.len, start);
+    if (n <= 0) return error.ReadFailed;
+    var data: []const u8 = tail[0..@intCast(n)];
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    // A torn final write (crash mid-line) is terminated so the event starts its own line.
+    if (data[data.len - 1] != '\n') {
+        try out.writer.writeByte('\n');
+        data = data[0..(std.mem.lastIndexOfScalar(u8, data, '\n') orelse 0)];
+        if (data.len == 0) return error.NoCompleteLine;
+    }
+    data = std.mem.trimEnd(u8, data, "\n");
+    const line = data[if (std.mem.lastIndexOfScalar(u8, data, '\n')) |i| i + 1 else 0..];
+    const parsed = try std.json.parseFromSlice(Last, gpa, line, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const l = parsed.value;
+    if (l.rec) |r| if (std.mem.eql(u8, r.type, "end")) return;
+    if (l.agent) |a| if (std.mem.eql(u8, a.type, "abnormal_end")) return;
+    var tsb: [24]u8 = undefined;
+    try session.writeAgentEvent(&out.writer, l.sid, l.uid, l.pid, recvNow(&tsb), "abnormal_end", .{ "reason", @tagName(session.Reason.agent_restart) });
+    try writeAll(fd, out.written());
+    if (c.fsync(fd) != 0) return error.FsyncFailed;
+}
+
+fn markInterrupted(gpa: std.mem.Allocator, dir: [:0]const u8) void {
+    const d = c.opendir(dir.ptr) orelse return log("cannot scan {s}", .{dir});
+    defer _ = c.closedir(d);
+    while (readdir(d)) |ent| {
+        const name = std.mem.sliceTo(&ent.name, 0);
+        if (!std.mem.endsWith(u8, name, ".ndjson")) continue;
+        markIfOpen(gpa, dir, name) catch |e| log("restart mark {s}: {s}", .{ name, @errorName(e) });
+    }
+}
 
 /// Tests point this at a buffer to observe log lines; null means stderr.
 var log_sink: ?*std.Io.Writer = null;
@@ -88,11 +168,20 @@ fn recvNow(buf: *[24]u8) []const u8 {
     return record.isoWall(buf, @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000), true);
 }
 
+fn refuse(fd: c_int, comptime fmt: []const u8, args: anytype) void {
+    _ = c.close(fd);
+    log(fmt, args);
+}
+
 fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, conns: *std.ArrayList(Conn), opts: Options) !void {
     const fd = c.accept4(listen_fd, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK);
     if (fd < 0) return;
     errdefer _ = c.close(fd);
-    if (conns.items.len >= opts.max_conns) return error.TooManyConnections;
+    // Refused connections are closed without `ok`.
+    if (conns.items.len >= opts.max_conns) return refuse(fd, "connection limit {d} reached; refusing", .{opts.max_conns});
+    var db: [std.fs.max_path_bytes:0]u8 = undefined;
+    const free = freeBytes(try cstr(&db, spool_fd_dir));
+    if (free == null or free.? < opts.min_free_bytes) return refuse(fd, "low free space on {s}; refusing", .{spool_fd_dir});
 
     var cred: extern struct { pid: i32, uid: u32, gid: u32 } = undefined;
     var len: c.socklen_t = @sizeOf(@TypeOf(cred));
@@ -177,6 +266,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         log("spool dir {s} must be a directory owned by uid {d} with mode 0700", .{ opts.spool_dir, c.geteuid() });
         return error.SpoolDirInsecure;
     }
+    // Before listening, so a session cannot be marked while still being recorded.
+    markInterrupted(gpa, dir);
     const listen_fd = try listenSocket(opts.socket_path);
     var conns: std.ArrayList(Conn) = .empty;
     var pfds: std.ArrayList(c.pollfd) = .empty;
@@ -184,13 +275,23 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         pfds.clearRetainingCapacity();
         try pfds.append(gpa, .{ .fd = listen_fd, .events = c.POLL.IN, .revents = 0 });
         for (conns.items) |cn| try pfds.append(gpa, .{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 });
-        if (c.poll(pfds.items.ptr, @intCast(pfds.items.len), -1) < 0) continue;
+        var any_dirty = false;
+        for (conns.items) |cn| any_dirty = any_dirty or cn.dirty;
+        // Wake within a second while data awaits its periodic fsync.
+        if (c.poll(pfds.items.ptr, @intCast(pfds.items.len), if (any_dirty) 1000 else -1) < 0) continue;
+        const now = nowMs();
+        for (conns.items) |*cn| if (cn.dirty and now - cn.last_sync >= 1000) syncConn(cn, now);
         // Conns first (backwards, so swapRemove is safe); new accepts get appended afterwards.
         var i = conns.items.len;
         while (i > 0) {
             i -= 1;
             if (pfds.items[i + 1].revents == 0) continue;
-            if (serve(gpa, &conns.items[i])) {
+            const cn = &conns.items[i];
+            const drop = serve(gpa, cn);
+            cn.dirty = true;
+            // The end/abnormal_end that closes a session is made durable at once.
+            if (drop or cn.sess.ended or now - cn.last_sync >= 1000) syncConn(cn, now);
+            if (drop) {
                 closeConn(&conns.items[i]);
                 _ = conns.swapRemove(i);
             }

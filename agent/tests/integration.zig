@@ -948,3 +948,100 @@ test "observer_agent_disconnect_after_child_exit_fails" {
     try testing.expect(std.mem.indexOf(u8, r.stderr, disconnected ++ "\n") != null);
     try testing.expect(std.mem.indexOf(u8, fa.received(), "\"type\":\"end\"") == null);
 }
+
+// ---- agent restart marking, durability, limits ----
+
+fn lastEnvelopeIsAbnormal(lines: []const std.json.Value, reason: []const u8) bool {
+    const ev = lines[lines.len - 1].object.get("agent") orelse return false;
+    return std.mem.eql(u8, ev.object.get("type").?.string, "abnormal_end") and std.mem.eql(u8, ev.object.get("reason").?.string, reason);
+}
+
+test "agent_restart_marks_open_sessions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "agent-restart", &.{});
+    // First session ends normally, so its file must stay untouched by the restart.
+    {
+        var done = try openSession(a, &ag);
+        defer done.deinit();
+        try done.send("exit 0\r");
+        try testing.expectEqual(@as(u8, 0), try done.wait(5000));
+    }
+    _ = try ag.waitEnd(a);
+    const before = try a.dupe(u8, try ag.spoolBytes(a));
+
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+    try ob.send("echo hello-'az'\r");
+    try ob.expect("hello-az", 5000);
+    ag.kill(9);
+    _ = ag.child.wait(testing.io) catch {};
+    try ob.expect("\r\n" ++ disconnected ++ "\r\n", 5000);
+    try testing.expectEqual(@as(u8, 1), try ob.wait(5000));
+
+    // Restart on the same spool; the dead agent's paths are reused, so free its copies only.
+    testing.allocator.free(ag.sock);
+    testing.allocator.free(ag.spool);
+    testing.allocator.free(ag.err_path);
+    ag = try harness.Agent.start(testing.allocator, "agent-restart", &.{});
+    defer ag.stop();
+    const lines = try ag.spoolLines(a);
+    var open: usize = 0;
+    var marked: usize = 0;
+    var sids: std.StringHashMap(void) = .init(a);
+    for (lines) |l| try sids.put(l.object.get("sid").?.string, {});
+    var it = sids.keyIterator();
+    while (it.next()) |sid| {
+        var last: ?std.json.Value = null;
+        for (lines) |l| if (std.mem.eql(u8, l.object.get("sid").?.string, sid.*)) {
+            last = l;
+        };
+        if (rec(last.?)) |r| {
+            try testing.expectEqualStrings("end", r.get("type").?.string);
+        } else {
+            open += 1;
+            if (lastEnvelopeIsAbnormal(&.{last.?}, "agent_restart")) marked += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), open);
+    try testing.expectEqual(@as(usize, 1), marked);
+    // The ended file's bytes are all still present, unchanged.
+    try testing.expect(std.mem.indexOf(u8, try ag.spoolBytes(a), before) != null);
+}
+
+test "agent_connection_cap" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "agent-cap", &.{ "--max-conns", "2" });
+    defer ag.stop();
+    var fds: [3]std.posix.fd_t = undefined;
+    for (&fds) |*fd| fd.* = try harness.connectRaw(ag.socketPath());
+    defer for (fds) |fd| {
+        _ = c.close(fd);
+    };
+    try readOk(fds[0]);
+    try readOk(fds[1]);
+    for (fds[0..2]) |fd| try sendAll(fd, start_line);
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), c.read(fds[2], &b, 1));
+    _ = try ag.waitLines(a, 2);
+    try testing.expectEqual(@as(usize, 2), (try ag.spoolLines(a)).len);
+    try testing.expect(std.mem.indexOf(u8, try ag.stderrText(a), "connection limit") != null);
+}
+
+test "agent_disk_threshold_refuses" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "agent-disk", &.{ "--min-free", "18446744073709551615" });
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{.{ "SSH_CONNECTION", "10.0.2.2 51544 10.0.2.15 22" }}), ws80x24);
+    defer ob.deinit();
+    try ob.expect("Armadillo Zero recorder unavailable; login refused\r\n", 3000);
+    try testing.expectEqual(@as(u8, 1), try ob.wait(1000));
+    try testing.expectEqual(@as(usize, 0), (try ag.spoolLines(a)).len);
+    try testing.expect(std.mem.indexOf(u8, try ag.stderrText(a), "free space") != null);
+}
