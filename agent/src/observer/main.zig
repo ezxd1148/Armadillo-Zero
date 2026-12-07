@@ -33,7 +33,8 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
-    _ = c.prctl(@backingInt(linux.PR.SET_DUMPABLE), @as(c_ulong, 0));
+    // Basis of the ptrace and /proc/<pid>/fd protection (and so of the outer-tty lock): fail closed.
+    if (c.prctl(@backingInt(linux.PR.SET_DUMPABLE), @as(c_ulong, 0)) != 0) return error.SetNotDumpableFailed;
     const arena = init.arena.allocator();
     const cfg = try config.load(arena, init.io, build_options.config_path);
 

@@ -259,7 +259,7 @@ fn uidAtCapacity(conns: []const Conn, pending: []const Pending, uid: u32, max: u
     return n >= perUidCap(max);
 }
 
-fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, conns: *std.ArrayList(Conn), pending: *std.ArrayList(Pending), opts: Options) !void {
+fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, dir_fd: c_int, conns: *std.ArrayList(Conn), pending: *std.ArrayList(Pending), opts: Options) !void {
     const fd = c.accept4(listen_fd, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK);
     if (fd < 0) return;
     errdefer _ = c.close(fd);
@@ -283,6 +283,8 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
     const file = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
     if (file < 0) return error.SpoolOpenFailed;
     errdefer _ = c.close(file);
+    // The new name must survive a power loss along with the records later fsynced into it.
+    if (c.fsync(dir_fd) != 0) return error.SpoolDirSyncFailed;
     // Room for every open session to be parked in `pending` later, so closing can never fail for memory.
     try pending.ensureTotalCapacity(gpa, pending.items.len + conns.items.len + 1);
     try conns.append(gpa, .{ .fd = fd, .file = file, .sess = .init(gpa, sid, cred.uid, cred.pid), .accepted = nowMs() });
@@ -390,6 +392,8 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         log("spool dir {s} must be a directory owned by uid {d} with mode 0700", .{ opts.spool_dir, c.geteuid() });
         return error.SpoolDirInsecure;
     }
+    const dir_fd = c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    if (dir_fd < 0) return error.SpoolDirFailed;
     // Own the socket path first (another live agent may be recording), then mark, then publish.
     try lockSocketPath(opts.socket_path);
     try markInterrupted(gpa, dir);
@@ -443,7 +447,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
                 _ = conns.swapRemove(i);
             }
         }
-        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, &pending, opts) catch |e| log("accept: {s}", .{@errorName(e)});
+        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, dir_fd, &conns, &pending, opts) catch |e| log("accept: {s}", .{@errorName(e)});
     }
 }
 
