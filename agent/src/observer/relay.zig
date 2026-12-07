@@ -128,7 +128,8 @@ fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u6
             .{ .fd = if (pend_len > 0) input else -1, .events = c.POLL.OUT, .revents = 0 },
             .{ .fd = if (src_open[0] and room) io.srcs[0] else -1, .events = c.POLL.IN, .revents = 0 },
             .{ .fd = if (src_open[1] and room) io.srcs[1] else -1, .events = c.POLL.IN, .revents = 0 },
-            .{ .fd = if (queued) sock else -1, .events = c.POLL.OUT, .revents = 0 },
+            // Always polled for input, even idle or in file transfer, so a hangup is seen at once.
+            .{ .fd = sock, .events = c.POLL.IN | @as(i16, if (queued) c.POLL.OUT else 0), .revents = 0 },
             .{ .fd = sfd, .events = c.POLL.IN, .revents = 0 },
         };
         var timeout: i64 = -1;
@@ -206,7 +207,16 @@ fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u6
             }
         };
 
-        if (fds[4].revents != 0) {
+        if (fds[4].revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) {
+            // The agent never sends after `ok`: stray bytes are dropped, EOF or an error is a hangup.
+            var junk: [64]u8 = undefined;
+            const n = c.recv(sock, &junk, junk.len, linux.MSG.DONTWAIT);
+            if (n == 0 or n < 0 and posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) {
+                if (status == null) return error.RecorderDisconnected;
+                break;
+            }
+        }
+        if (queued and fds[4].revents & c.POLL.OUT != 0) {
             const o = out.?;
             const q = o.queued();
             const n = c.send(sock, q.ptr, q.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);

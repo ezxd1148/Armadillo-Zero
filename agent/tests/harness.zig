@@ -498,3 +498,93 @@ pub const Observer = struct {
         self.master = -1;
     }
 };
+
+/// A stand-in agent on `path`: accepts one connection, sends `ok\n`, and stores every byte it
+/// reads, on a thread of its own. `slow` sleeps 20 ms after each read of at most 64 KiB;
+/// `close_after_first_line` closes the connection once the first line (`start`) has arrived.
+pub const FakeAgent = struct {
+    pub const Mode = enum { slow, close_after_first_line };
+
+    st: *State,
+
+    const State = struct {
+        gpa: Allocator,
+        path: []u8,
+        lfd: c_int,
+        mode: Mode,
+        thread: ?std.Thread = null,
+        stopping: std.atomic.Value(bool) = .init(false),
+        count: std.atomic.Value(usize) = .init(0),
+        data: std.ArrayList(u8) = .empty,
+    };
+
+    pub fn start(gpa: Allocator, path: []const u8, mode: Mode) !FakeAgent {
+        var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+        if (path.len >= addr.path.len) return error.NameTooLong;
+        @memcpy(addr.path[0..path.len], path);
+        std.Io.Dir.deleteFileAbsolute(std.testing.io, path) catch {};
+        const lfd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+        if (lfd < 0) return error.SocketFailed;
+        errdefer _ = std.c.close(lfd);
+        if (std.c.bind(lfd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)) != 0) return error.BindFailed;
+        if (std.c.listen(lfd, 1) != 0) return error.ListenFailed;
+        const st = try gpa.create(State);
+        errdefer gpa.destroy(st);
+        st.* = .{ .gpa = gpa, .path = try gpa.dupe(u8, path), .lfd = lfd, .mode = mode };
+        errdefer gpa.free(st.path);
+        st.thread = try std.Thread.spawn(.{}, serve, .{st});
+        return .{ .st = st };
+    }
+
+    fn serve(st: *State) void {
+        var conn: c_int = -1;
+        while (conn < 0) {
+            if (st.stopping.load(.acquire)) return;
+            var pfd = [1]std.c.pollfd{.{ .fd = st.lfd, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, 100) > 0) conn = std.c.accept4(st.lfd, null, null, std.c.SOCK.CLOEXEC);
+        }
+        defer _ = std.c.close(conn);
+        _ = std.c.write(conn, "ok\n", 3);
+        var buf: [64 * 1024]u8 = undefined;
+        while (!st.stopping.load(.acquire)) {
+            var pfd = [1]std.c.pollfd{.{ .fd = conn, .events = std.c.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, 100) <= 0) continue;
+            const n = std.c.read(conn, &buf, buf.len);
+            if (n <= 0) return;
+            const got = buf[0..@intCast(n)];
+            st.data.appendSlice(st.gpa, got) catch return;
+            _ = st.count.fetchAdd(got.len, .release);
+            switch (st.mode) {
+                .slow => {
+                    const ts: std.c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                    _ = std.c.nanosleep(&ts, null);
+                },
+                .close_after_first_line => if (std.mem.indexOfScalar(u8, got, '\n') != null) return,
+            }
+        }
+    }
+
+    pub fn bytesReceived(self: FakeAgent) usize {
+        return self.st.count.load(.acquire);
+    }
+
+    /// Waits for the connection to end (the observer must have exited) and returns every byte
+    /// received; valid until `stop`.
+    pub fn received(self: FakeAgent) []const u8 {
+        if (self.st.thread) |t| t.join();
+        self.st.thread = null;
+        return self.st.data.items;
+    }
+
+    /// Stops and joins the thread, removes the socket and frees everything.
+    pub fn stop(self: FakeAgent) void {
+        const st = self.st;
+        st.stopping.store(true, .release);
+        if (st.thread) |t| t.join();
+        _ = std.c.close(st.lfd);
+        std.Io.Dir.deleteFileAbsolute(std.testing.io, st.path) catch {};
+        st.data.deinit(st.gpa);
+        st.gpa.free(st.path);
+        st.gpa.destroy(st);
+    }
+};

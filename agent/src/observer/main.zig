@@ -12,11 +12,17 @@ const c = std.c;
 const linux = std.os.linux;
 
 const refused = "Armadillo Zero recorder unavailable; login refused\n";
+const disconnected = "Armadillo Zero recorder disconnected; ending session\n";
 const raw_failed = "armadillo-observer: cannot set terminal raw mode; login refused\n";
 
 pub fn main(init: std.process.Init) u8 {
+    // Printed here, after run()'s defers restored the terminal, so `\n` starts a new line.
     return run(init) catch |err| {
-        std.debug.print("armadillo-observer: {s}\n", .{@errorName(err)});
+        switch (err) {
+            error.RecorderUnavailable => _ = c.write(2, refused, refused.len),
+            error.RecorderDisconnected => _ = c.write(2, disconnected, disconnected.len),
+            else => std.debug.print("armadillo-observer: {s}\n", .{@errorName(err)}),
+        }
         return 1;
     };
 }
@@ -39,10 +45,7 @@ fn run(init: std.process.Init) !u8 {
     const mask = relay.signalMask();
     posix.sigprocmask(c.SIG.BLOCK, &mask, null);
 
-    const sock = connectAgent(cfg.socket) catch {
-        _ = c.write(2, refused, refused.len);
-        return 1;
-    };
+    const sock = connectAgent(cfg.socket) catch return error.RecorderUnavailable;
     defer _ = c.close(sock);
 
     // Raw mode is a precondition: a cooked outer terminal would echo hidden input and eat Ctrl-C.
@@ -72,10 +75,7 @@ fn run(init: std.process.Init) !u8 {
         .rows = if (ws) |w| w.row else 24,
     });
     // Nothing runs unless the recorder has its `start`.
-    if (!relay.flush(sock, &out)) {
-        _ = c.write(2, refused, refused.len);
-        return 1;
-    }
+    if (!relay.flush(sock, &out)) return error.RecorderUnavailable;
 
     try init.environ_map.put("SHELL", cfg.shell);
     const envp = try init.environ_map.createPosixBlock(arena, .{});

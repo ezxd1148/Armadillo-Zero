@@ -809,3 +809,113 @@ test "observer_non_tty_login_recorded" {
     try testing.expect(std.mem.indexOf(u8, out, "echo piped") == null); // stdin is never recorded
     try testing.expectEqualStrings("end", (try lastRec(lines)).get("type").?.string);
 }
+
+/// `<it_dir>/<name>.sock`, for a FakeAgent.
+fn fakeSock(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(testing.io, p.dir);
+    return std.fmt.allocPrint(a, "{s}/{s}.sock", .{ p.dir, name });
+}
+
+/// Waits up to 2 s until no process has `AZ_IT_MARK=<mark>` in its environment.
+fn waitNoProcWith(mark: []const u8) !void {
+    const io = testing.io;
+    var want_buf: [64]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "AZ_IT_MARK={s}\x00", .{mark});
+    const deadline = harness.nowMs() + 2000;
+    while (true) {
+        var found: ?[]const u8 = null;
+        var proc = try std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true });
+        defer proc.close(io);
+        var it = proc.iterate();
+        var path: [64]u8 = undefined;
+        var env: [65536]u8 = undefined;
+        var name: [16]u8 = undefined;
+        while (try it.next(io)) |ent| {
+            _ = std.fmt.parseInt(u32, ent.name, 10) catch continue;
+            const text = proc.readFile(io, try std.fmt.bufPrint(&path, "{s}/environ", .{ent.name}), &env) catch continue;
+            if (std.mem.indexOf(u8, text, want) != null) {
+                const n = @min(ent.name.len, name.len);
+                @memcpy(name[0..n], ent.name[0..n]);
+                found = name[0..n];
+                break;
+            }
+        }
+        const pid = found orelse return;
+        if (harness.nowMs() >= deadline) {
+            std.debug.print("process {s} still has AZ_IT_MARK={s}\n", .{ pid, mark });
+            return error.LeftoverProcess;
+        }
+        _ = c.poll(undefined, 0, 20);
+    }
+}
+
+const disconnected = "Armadillo Zero recorder disconnected; ending session";
+
+test "observer_slow_agent_pauses_not_kills" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sock = try fakeSock(a, "fa-slow");
+    var fa = try harness.FakeAgent.start(testing.allocator, sock, .slow);
+    defer fa.stop();
+    try harness.writeConfig(sock, "/bin/bash");
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{}), ws80x24);
+    defer ob.deinit();
+
+    try ob.send("head -c 3000000 /dev/zero | base64 -w 76; echo done-'az'\r");
+    try ob.expect("done-az", 30000);
+    try ob.send("exit\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(10000));
+
+    const bytes = fa.received();
+    try testing.expectEqual(bytes.len, fa.bytesReceived());
+    try testing.expect(std.mem.endsWith(u8, bytes, "\n"));
+    var seq: i64 = 0;
+    var last: []const u8 = "";
+    var decoded: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes[0 .. bytes.len - 1], '\n');
+    while (it.next()) |l| : (seq += 1) {
+        const r = (try std.json.parseFromSliceLeaky(std.json.Value, a, l, .{})).object;
+        try testing.expectEqual(seq, r.get("seq").?.integer);
+        last = r.get("type").?.string;
+        if (std.mem.eql(u8, last, "out")) decoded += try std.base64.standard.Decoder.calcSizeForSlice(r.get("data").?.string);
+    }
+    try testing.expectEqualStrings("end", last);
+    try testing.expect(decoded >= 4_000_000);
+}
+
+test "observer_agent_disconnect_ends_session" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sock = try fakeSock(a, "fa-cut");
+    var fa = try harness.FakeAgent.start(testing.allocator, sock, .close_after_first_line);
+    defer fa.stop();
+    try harness.writeConfig(sock, "/bin/bash");
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{.{ "AZ_IT_MARK", "cut-pty" }}), ws80x24);
+    defer ob.deinit();
+
+    // The cut lands right after `start`, maybe before the shell runs anything: the /proc scan,
+    // not a command's timing, proves the shell is gone.
+    try ob.expect(disconnected ++ "\r\n", 5000);
+    try testing.expectEqual(@as(u8, 1), try ob.wait(5000));
+    try waitNoProcWith("cut-pty");
+}
+
+test "observer_agent_disconnect_ends_file_transfer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sock = try fakeSock(a, "fa-cut-sftp");
+    var fa = try harness.FakeAgent.start(testing.allocator, sock, .close_after_first_line);
+    defer fa.stop();
+    try harness.writeConfig(sock, "/bin/bash");
+    const server = try writeScript(a, "cut/sftp-server", "#!/bin/sh\nsleep 15; printf finished\n");
+
+    const r = try harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{.{ "AZ_IT_MARK", "cut-sftp" }}), "");
+    try testing.expectEqual(@as(u8, 1), r.code);
+    try testing.expect(std.mem.indexOf(u8, r.stderr, disconnected ++ "\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r.stdout, "finished") == null);
+    try waitNoProcWith("cut-sftp");
+}
