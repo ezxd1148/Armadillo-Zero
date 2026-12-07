@@ -6,11 +6,13 @@ const testing = std.testing;
 pub const Config = struct {
     socket: []const u8 = "/run/armadillo/observer.sock",
     shell: []const u8 = "/bin/bash",
+    /// The only first word passed through as an sftp transfer (exec'd directly, unrecorded).
+    sftp_server: []const u8 = "/usr/libexec/openssh/sftp-server",
 };
 
 /// Parses `key = value` lines. Blank lines and `#` comments are ignored;
-/// keys are `socket` and `shell`; values must be absolute paths.
-pub fn parse(arena: std.mem.Allocator, text: []const u8) error{ UnknownKey, BadLine, ShellNotAbsolute, SocketNotAbsolute, OutOfMemory }!Config {
+/// keys are `socket`, `shell` and `sftp_server`; values must be absolute paths.
+pub fn parse(arena: std.mem.Allocator, text: []const u8) error{ UnknownKey, BadLine, ShellNotAbsolute, SocketNotAbsolute, SftpServerNotAbsolute, OutOfMemory }!Config {
     var config: Config = .{};
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -25,6 +27,9 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) error{ UnknownKey, BadL
         } else if (std.mem.eql(u8, key, "shell")) {
             if (!std.fs.path.isAbsolute(value)) return error.ShellNotAbsolute;
             config.shell = try arena.dupe(u8, value);
+        } else if (std.mem.eql(u8, key, "sftp_server")) {
+            if (!std.fs.path.isAbsolute(value)) return error.SftpServerNotAbsolute;
+            config.sftp_server = try arena.dupe(u8, value);
         } else {
             return error.UnknownKey;
         }
@@ -48,6 +53,15 @@ test "config: defaults on empty text" {
     const config = try parse(arena.allocator(), "");
     try testing.expectEqualStrings("/run/armadillo/observer.sock", config.socket);
     try testing.expectEqualStrings("/bin/bash", config.shell);
+    try testing.expectEqualStrings("/usr/libexec/openssh/sftp-server", config.sftp_server);
+}
+
+test "config: sftp_server override and validation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const config = try parse(arena.allocator(), "sftp_server = /usr/lib/openssh/sftp-server\n");
+    try testing.expectEqualStrings("/usr/lib/openssh/sftp-server", config.sftp_server);
+    try testing.expectError(error.SftpServerNotAbsolute, parse(arena.allocator(), "sftp_server = sftp-server\n"));
 }
 
 test "config: shell override" {

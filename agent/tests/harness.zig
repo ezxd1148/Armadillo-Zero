@@ -248,10 +248,15 @@ pub fn waitForegroundChild(parent: std.posix.pid_t, name: []const u8, timeout_ms
 
 /// Writes `<it_dir>/observer.conf`, the config `observer-it` reads.
 pub fn writeConfig(socket_path: []const u8, shell: []const u8) !void {
+    return writeConfigSftp(socket_path, shell, "/usr/libexec/openssh/sftp-server");
+}
+
+/// `writeConfig` with an `sftp_server` path (the one first word passed through unrecorded).
+pub fn writeConfigSftp(socket_path: []const u8, shell: []const u8, sftp_server: []const u8) !void {
     const io = std.testing.io;
     try std.Io.Dir.cwd().createDirPath(io, opts.it_dir);
     var buf: [4096]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "socket = {s}\nshell = {s}\n", .{ socket_path, shell });
+    const text = try std.fmt.bufPrint(&buf, "socket = {s}\nshell = {s}\nsftp_server = {s}\n", .{ socket_path, shell, sftp_server });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.it_dir ++ "/observer.conf", .data = text });
 }
 

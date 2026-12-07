@@ -774,12 +774,13 @@ test "observer_file_transfer_not_recorded" {
     const a = arena.allocator();
     var ag = try harness.Agent.start(testing.allocator, "obs-sftp", &.{});
     defer ag.stop();
-    try harness.writeConfig(ag.socketPath(), "/bin/bash");
-    const server = try writeScript(a, "bin/sftp-server", "#!/bin/sh\nprintf SECRETFILE\n");
+    // Exec'd directly: "$0 $#" shows no shell ran it (a `sh -c` would not pass two args).
+    const server = try writeScript(a, "bin/sftp-server", "#!/bin/sh\nprintf SECRETFILE-%s \"$#\"\n");
+    try harness.writeConfigSftp(ag.socketPath(), "/bin/bash", server);
 
-    const r = try harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{}), "");
+    const r = try harness.runPiped(a, &.{ "x", "-c", try std.fmt.allocPrint(a, "{s} -e  -l", .{server}) }, try sessionEnv(a, &.{}), "");
     try testing.expectEqual(@as(u8, 0), r.code);
-    try testing.expectEqualStrings("SECRETFILE", r.stdout);
+    try testing.expectEqualStrings("SECRETFILE-2", r.stdout);
 
     const lines = try ag.waitEnd(a);
     try testing.expectEqual(@as(usize, 2), lines.len);
@@ -789,6 +790,59 @@ test "observer_file_transfer_not_recorded" {
     var b64: [std.base64.standard.Encoder.calcSize("SECRETFILE".len)]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, raw, "SECRETFILE") == null);
     try testing.expect(std.mem.indexOf(u8, raw, std.base64.standard.Encoder.encode(&b64, "SECRETFILE")) == null);
+}
+
+test "observer_fake_sftp_server_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-fake-sftp", &.{});
+    defer ag.stop();
+    const real = try writeScript(a, "bin/sftp-server", "#!/bin/sh\nexit 0\n");
+    try harness.writeConfigSftp(ag.socketPath(), "/bin/bash", real);
+    const env = try sessionEnv(a, &.{});
+    // A user-owned `sftp-server` that is really a shell.
+    const fake = try std.fmt.allocPrint(a, "{s}/home/bin/sftp-server", .{(try harness.itPaths(a)).dir});
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(fake).?);
+    try std.Io.Dir.cwd().symLink(testing.io, "/bin/bash", fake, .{});
+
+    const r = try harness.runPiped(a, &.{ "x", "-c", fake }, env, "echo LEAK-$((3*3))\n");
+    try testing.expectEqualStrings("LEAK-9\n", r.stdout);
+    const lines = try ag.waitEnd(a);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "LEAK-9") != null);
+}
+
+test "observer_scp_with_shell_tail_recorded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-scp-tail", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+
+    const r = try harness.runPiped(a, &.{ "x", "-c", "scp -f /dev/null </dev/null; bash" }, try sessionEnv(a, &.{}), "echo LEAK2-$((5*5))\n");
+    try testing.expect(std.mem.indexOf(u8, r.stdout, "LEAK2-25") != null);
+    const lines = try ag.waitEnd(a);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "LEAK2-25") != null);
+}
+
+test "observer_scp_source_mode_passes_through" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    std.Io.Dir.accessAbsolute(testing.io, "/usr/bin/scp", .{ .execute = true }) catch return error.SkipZigTest;
+    var ag = try harness.Agent.start(testing.allocator, "obs-scp-src", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+    const file = try writeScript(a, "scp-src/payload", "SCPSECRET");
+
+    // Three acks: start, after the header, after the data.
+    const r = try harness.runPiped(a, &.{ "x", "-c", try std.fmt.allocPrint(a, "scp -f {s}", .{file}) }, try sessionEnv(a, &.{}), "\x00\x00\x00");
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expect(std.mem.indexOf(u8, r.stdout, "SCPSECRET") != null);
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expect(std.mem.indexOf(u8, try ag.spoolBytes(a), "U0NQU0VDUkVU") == null); // base64("SCPSECRET")
 }
 
 /// Writes an executable `<it_dir>/<rel>`; returns its absolute path.
@@ -836,7 +890,7 @@ test "observer_refuses_transfer_when_start_undeliverable" {
         _ = c.close(conn);
     };
 
-    try harness.writeConfig(sock, "/bin/bash");
+    try harness.writeConfigSftp(sock, "/bin/bash", server);
     const r = harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{}), "");
     th.join();
     const res = try r;
@@ -979,8 +1033,8 @@ test "observer_agent_disconnect_ends_file_transfer" {
     const sock = try fakeSock(a, "fa-cut-sftp");
     var fa = try harness.FakeAgent.start(testing.allocator, sock, .close_after_first_line);
     defer fa.stop();
-    try harness.writeConfig(sock, "/bin/bash");
     const server = try writeScript(a, "cut/sftp-server", "#!/bin/sh\nsleep 15; printf finished\n");
+    try harness.writeConfigSftp(sock, "/bin/bash", server);
 
     const r = try harness.runPiped(a, &.{ "x", "-c", server }, try sessionEnv(a, &.{.{ "AZ_IT_MARK", "cut-sftp" }}), "");
     try testing.expectEqual(@as(u8, 1), r.code);

@@ -110,14 +110,23 @@ fn run(init: std.process.Init) !u8 {
         return status.code();
     }
 
-    // File transfers are passed through unrecorded: only `start` and `end` are sent.
-    const transfer = if (cmd) |s| meta.isFileTransfer(s) else false;
-    const child = try spawnPiped(path, argv, envp.slice.ptr);
-    const status = relay.runPiped(child.pid, child.stdin, child.stdout, child.stderr, sock, if (transfer) null else &out, t0) catch |err| {
+    // File transfers are exec'd directly (no shell) and passed through unrecorded: only
+    // `start` and `end` are sent.
+    const transfer: ?meta.Transfer = if (cmd) |s| try meta.fileTransfer(arena, s, cfg.sftp_server) else null;
+    var exec_path = path;
+    var exec_argv = argv;
+    if (transfer) |t| {
+        exec_path = try arena.dupeSentinel(u8, t.path, 0);
+        const xs = try arena.allocSentinel(?[*:0]const u8, t.argv.len, null);
+        for (t.argv, xs) |w, *d| d.* = try arena.dupeSentinel(u8, w, 0);
+        exec_argv = xs;
+    }
+    const child = try spawnPiped(exec_path, exec_argv, envp.slice.ptr);
+    const status = relay.runPiped(child.pid, child.stdin, child.stdout, child.stderr, sock, if (transfer != null) null else &out, t0) catch |err| {
         relay.hangupAndReap(child.pid);
         return err;
     };
-    if (transfer) {
+    if (transfer != null) {
         try out.addEnd(status.exit, status.signal, relay.monoMs() -| t0);
         if (!relay.flush(sock, &out)) return error.RecorderDisconnected;
     }

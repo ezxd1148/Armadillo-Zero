@@ -33,19 +33,39 @@ pub fn srcFromSshConnection(buf: []u8, env: ?[]const u8) ?[]const u8 {
     return std.fmt.bufPrint(buf, "{s}:{s}", .{ ip, port }) catch null;
 }
 
-/// True for commands that transfer files: `sftp-server`, or `scp` with `-t`
-/// (to) or `-f` (from). Matches on the first word's basename and whole flag words.
-pub fn isFileTransfer(cmd: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, cmd, " \t\n");
-    const first = it.next() orelse return false;
-    const base = std.fs.path.basename(first);
-    if (std.mem.eql(u8, base, "sftp-server")) return true;
-    if (std.mem.eql(u8, base, "scp")) {
-        while (it.next()) |arg| {
-            if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "-f")) return true;
+/// A file transfer to exec directly (no shell): `path` is the binary, `argv` the split words.
+pub const Transfer = struct { path: []const u8, argv: []const []const u8 };
+
+/// Characters that make a shell do more than run one program with plain words.
+const shell_meta = ";&|<>$`()\n*?[]{}~!'\"\\";
+
+/// Classifies `cmd` as a file transfer only when it has no shell metacharacters and either
+/// its first word is exactly `sftp_server`, or it is `scp` in server mode (`-t` or `-f`)
+/// with only scp server flags and paths. Everything else is recorded. `argv` is from `arena`.
+pub fn fileTransfer(arena: std.mem.Allocator, cmd: []const u8, sftp_server: []const u8) error{OutOfMemory}!?Transfer {
+    if (std.mem.indexOfAny(u8, cmd, shell_meta) != null) return null;
+    var words: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, cmd, " \t");
+    while (it.next()) |w| try words.append(arena, w);
+    if (words.items.len == 0) return null;
+    const argv = words.items;
+    if (std.mem.eql(u8, argv[0], sftp_server)) return .{ .path = sftp_server, .argv = argv };
+    if (!std.mem.eql(u8, argv[0], "scp")) return null;
+    var server_mode = false;
+    var dashdash = false;
+    for (argv[1..]) |w| {
+        // glibc getopt permutes: a dash word is a flag anywhere before `--`.
+        if (dashdash or !std.mem.startsWith(u8, w, "-")) continue; // a path
+        if (std.mem.eql(u8, w, "--")) {
+            dashdash = true;
+        } else if (std.mem.eql(u8, w, "-t") or std.mem.eql(u8, w, "-f")) {
+            server_mode = true;
+        } else if (!(std.mem.eql(u8, w, "-d") or std.mem.eql(u8, w, "-r") or std.mem.eql(u8, w, "-p") or std.mem.eql(u8, w, "-v"))) {
+            return null;
         }
     }
-    return false;
+    if (!server_mode) return null;
+    return .{ .path = "/usr/bin/scp", .argv = argv };
 }
 
 test "meta: parseArgs login shell argv0" {
@@ -112,26 +132,50 @@ test "meta: srcFromSshConnection non-numeric port" {
     try testing.expect(srcFromSshConnection(&buf, "10.0.2.2 abc 10.0.2.15 22") == null);
 }
 
-test "meta: isFileTransfer sftp-server" {
-    try testing.expect(isFileTransfer("/usr/libexec/openssh/sftp-server"));
-    try testing.expect(isFileTransfer("sftp-server"));
+fn expectTransfer(cmd: []const u8, path: []const u8, argv: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = (try fileTransfer(arena.allocator(), cmd, sftp)) orelse return error.NotTransfer;
+    try testing.expectEqualStrings(path, t.path);
+    try testing.expectEqual(argv.len, t.argv.len);
+    for (argv, t.argv) |want, got| try testing.expectEqualStrings(want, got);
 }
 
-test "meta: isFileTransfer scp with -t or -f" {
-    try testing.expect(isFileTransfer("scp -t /tmp"));
-    try testing.expect(isFileTransfer("scp -f /tmp"));
-    try testing.expect(isFileTransfer("/usr/bin/scp -t /tmp"));
+fn expectRecorded(cmd: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect((try fileTransfer(arena.allocator(), cmd, sftp)) == null);
 }
 
-test "meta: isFileTransfer other commands" {
-    try testing.expect(!isFileTransfer("scp foo"));
-    try testing.expect(!isFileTransfer("ls"));
-    try testing.expect(!isFileTransfer("scp"));
-    try testing.expect(!isFileTransfer("ssh -t host"));
+const sftp = "/usr/libexec/openssh/sftp-server";
+
+test "meta: fileTransfer configured sftp-server, split argv" {
+    try expectTransfer(sftp, sftp, &.{sftp});
+    try expectTransfer(sftp ++ "\t-e -l INFO", sftp, &.{ sftp, "-e", "-l", "INFO" });
 }
 
-test "meta: is_file_transfer_tab_separated" {
-    try testing.expect(isFileTransfer("scp\t-t /tmp"));
-    try testing.expect(isFileTransfer("/usr/libexec/openssh/sftp-server\t-e"));
-    try testing.expect(!isFileTransfer("scp\tfoo"));
+test "meta: fileTransfer scp server mode" {
+    try expectTransfer("scp -t /tmp", "/usr/bin/scp", &.{ "scp", "-t", "/tmp" });
+    try expectTransfer("scp -v -r -p -d -f -- /tmp/a b", "/usr/bin/scp", &.{ "scp", "-v", "-r", "-p", "-d", "-f", "--", "/tmp/a", "b" });
+    try expectTransfer("scp\t-t /tmp", "/usr/bin/scp", &.{ "scp", "-t", "/tmp" });
+}
+
+test "meta: fileTransfer rejects look-alikes and shell syntax" {
+    try expectRecorded("sftp-server"); // not the configured path
+    try expectRecorded("/home/u/bin/sftp-server");
+    try expectRecorded("/usr/libexec/openssh/sftp-server2");
+    try expectRecorded("/usr/bin/scp -t /tmp"); // only the bare word `scp`
+    try expectRecorded("scp foo"); // client mode
+    try expectRecorded("scp");
+    try expectRecorded("scp -o ProxyCommand=sh -t /tmp");
+    try expectRecorded("scp -t /tmp -S sh"); // a flag after a path
+    try expectRecorded("ssh -t host");
+    try expectRecorded("ls");
+    try expectRecorded("");
+    for ([_][]const u8{ ";", "&", "|", "<", ">", "$", "`", "(", ")", "\n", "*", "?", "[", "]", "{", "}", "~", "!", "'", "\"", "\\" }) |m| {
+        var buf: [64]u8 = undefined;
+        try expectRecorded(try std.fmt.bufPrint(&buf, "scp -f /dev/null{s}", .{m}));
+        try expectRecorded(try std.fmt.bufPrint(&buf, sftp ++ " {s}", .{m}));
+    }
+    try expectRecorded("scp -f /dev/null </dev/null; bash");
 }
