@@ -36,8 +36,9 @@ fn nowMs() i64 {
 var sync_fn: *const fn (c_int) callconv(.c) c_int = c.fsync;
 
 /// A failed fsync leaves the file dirty and defers the retry by 1 s. Returns whether the file is durable.
-fn syncConn(conn: *Conn, now: i64) bool {
-    if (now < conn.next_retry) return false;
+/// `force` (the end/close path) makes one attempt even inside the backoff.
+fn syncConn(conn: *Conn, now: i64, force: bool) bool {
+    if (!force and now < conn.next_retry) return false;
     if (sync_fn(conn.file) != 0) {
         log("session {s}: fsync failed; will retry", .{conn.sess.sid});
         conn.next_retry = now + 1000;
@@ -226,12 +227,16 @@ fn refuse(fd: c_int, comptime fmt: []const u8, args: anytype) void {
     log(fmt, args);
 }
 
-fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, conns: *std.ArrayList(Conn), opts: Options) !void {
+fn atCapacity(active: usize, pending: usize, max: u16) bool {
+    return active + pending >= max;
+}
+
+fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, conns: *std.ArrayList(Conn), pending: *std.ArrayList(Pending), opts: Options) !void {
     const fd = c.accept4(listen_fd, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK);
     if (fd < 0) return;
     errdefer _ = c.close(fd);
     // Refused connections are closed without `ok`.
-    if (conns.items.len >= opts.max_conns) return refuse(fd, "connection limit {d} reached; refusing", .{opts.max_conns});
+    if (atCapacity(conns.items.len, pending.items.len, opts.max_conns)) return refuse(fd, "connection limit {d} reached; refusing", .{opts.max_conns});
     var db: [std.fs.max_path_bytes:0]u8 = undefined;
     const free = freeBytes(try cstr(&db, spool_fd_dir));
     if (free == null or free.? < opts.min_free_bytes) return refuse(fd, "low free space on {s}; refusing", .{spool_fd_dir});
@@ -249,6 +254,8 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
     const file = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
     if (file < 0) return error.SpoolOpenFailed;
     errdefer _ = c.close(file);
+    // Room for every open session to be parked in `pending` later, so closing can never fail for memory.
+    try pending.ensureTotalCapacity(gpa, pending.items.len + conns.items.len + 1);
     try conns.append(gpa, .{ .fd = fd, .file = file, .sess = .init(gpa, sid, cred.uid, cred.pid) });
     // From here conns owns both descriptors; the errdefers above no longer apply (nothing below returns an error).
     writeAll(fd, "ok\n") catch |e| {
@@ -270,12 +277,14 @@ fn closeSocket(conn: *Conn) void {
 }
 
 /// Closes a dropped connection; if its final fsync failed the file moves to `pending` for retries.
-fn finishConn(gpa: std.mem.Allocator, conn: *Conn, pending: *std.ArrayList(Pending), now: i64) void {
-    if (syncConn(conn, now)) return closeConn(conn);
-    pending.append(gpa, .{ .file = conn.file, .sid = conn.sess.sid, .next_retry = conn.next_retry }) catch {
-        log("session {s}: out of memory; closing without a durable sync", .{conn.sess.sid});
-        return closeConn(conn);
-    };
+/// Fails closed (the service exits; restart marking covers the session) if it cannot be retained.
+fn finishConn(conn: *Conn, pending: *std.ArrayList(Pending), now: i64) !void {
+    if (syncConn(conn, now, true)) return closeConn(conn);
+    if (pending.items.len >= pending.capacity) {
+        log("session {s}: cannot retain unsynced file; exiting", .{conn.sess.sid});
+        return error.CannotRetainSession;
+    }
+    pending.appendAssumeCapacity(.{ .file = conn.file, .sid = conn.sess.sid, .next_retry = conn.next_retry });
     closeSocket(conn);
 }
 
@@ -352,7 +361,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         const now = nowMs();
         retryPending(&pending, now);
         for (conns.items) |*cn| if (cn.dirty and now - cn.last_sync >= 1000) {
-            _ = syncConn(cn, now);
+            _ = syncConn(cn, now, false);
         };
         // Conns first (backwards, so swapRemove is safe); new accepts get appended afterwards.
         var i = conns.items.len;
@@ -364,14 +373,14 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
             cn.dirty = true;
             // The end/abnormal_end that closes a session is made durable at once.
             if (!drop and (cn.sess.ended or now - cn.last_sync >= 1000)) {
-                _ = syncConn(cn, now);
+                _ = syncConn(cn, now, cn.sess.ended);
             }
             if (drop) {
-                finishConn(gpa, cn, &pending, now);
+                try finishConn(cn, &pending, now);
                 _ = conns.swapRemove(i);
             }
         }
-        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, opts) catch |e| log("accept: {s}", .{@errorName(e)});
+        if (pfds.items[0].revents != 0) accept(gpa, listen_fd, opts.spool_dir, &conns, &pending, opts) catch |e| log("accept: {s}", .{@errorName(e)});
     }
 }
 
@@ -427,16 +436,18 @@ test "failed_fsync_keeps_file_dirty_and_retries" {
     defer log_sink = null;
     var conn: Conn = .{ .fd = -1, .file = -1, .sess = .init(std.testing.allocator, "0123456789abcdef0123456789abcdef".*, 1, 2), .dirty = true, .last_sync = 5 };
     defer conn.sess.deinit();
-    try std.testing.expect(!syncConn(&conn, 2000));
+    try std.testing.expect(!syncConn(&conn, 2000, false));
     try std.testing.expect(conn.dirty);
-    try std.testing.expect(!syncConn(&conn, 2500)); // inside the retry backoff: not attempted
+    try std.testing.expect(!syncConn(&conn, 2500, false)); // inside the retry backoff: not attempted
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logw.buffered(), "fsync failed"));
+    try std.testing.expect(!syncConn(&conn, 2600, true)); // a close forces exactly one attempt
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, logw.buffered(), "fsync failed"));
     try std.testing.expectEqual(@as(i64, 5), conn.last_sync);
     try std.testing.expect(std.mem.indexOf(u8, logw.buffered(), "0123456789abcdef0123456789abcdef: fsync failed; will retry") != null);
     T.fail = false;
-    try std.testing.expect(syncConn(&conn, 3000));
+    try std.testing.expect(syncConn(&conn, 3700, false));
     try std.testing.expect(!conn.dirty);
-    try std.testing.expectEqual(@as(i64, 3000), conn.last_sync);
+    try std.testing.expectEqual(@as(i64, 3700), conn.last_sync);
 }
 
 test "failed_sync_on_close_is_retried_then_file_closed" {
@@ -449,7 +460,7 @@ test "failed_sync_on_close_is_retried_then_file_closed" {
     const prev = sync_fn;
     sync_fn = T.sync;
     defer sync_fn = prev;
-    var logbuf: [512]u8 = undefined;
+    var logbuf: [1024]u8 = undefined;
     var logw: std.Io.Writer = .fixed(&logbuf);
     log_sink = &logw;
     defer log_sink = null;
@@ -458,8 +469,13 @@ test "failed_sync_on_close_is_retried_then_file_closed" {
     var conn: Conn = .{ .fd = -1, .file = -1, .sess = .init(gpa, sid.*, 1, 2), .dirty = true };
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(gpa);
-    finishConn(gpa, &conn, &pending, 1000);
+    try std.testing.expectError(error.CannotRetainSession, finishConn(&conn, &pending, 1000)); // no reserved room
+    try pending.ensureTotalCapacity(gpa, 1);
+    try finishConn(&conn, &pending, 1000);
     try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+    // Pending work counts toward the connection cap: 1 active + 1 pending fills max_conns=2.
+    try std.testing.expect(atCapacity(1, pending.items.len, 2));
+    try std.testing.expect(!atCapacity(1, 0, 2));
     retryPending(&pending, 1500); // backoff not over
     try std.testing.expectEqual(@as(usize, 1), pending.items.len);
     retryPending(&pending, 2100); // fails again
