@@ -24,6 +24,8 @@ USERS_FILE="/etc/armadillo/observed-users"
 CONF_FILE="/etc/armadillo/observer.conf"
 UNIT_FILE="/etc/systemd/system/armadillo-agent.service"
 SOCKET="/run/armadillo/observer.sock"
+PAM_CHSH="/etc/pam.d/chsh"
+PAM_MARK="# Armadillo Zero: only root may change login shells"
 
 # 1. Validate the target users: refuse root (by name or by resolved UID) and
 #    non-existent users, before changing anything.
@@ -116,6 +118,11 @@ if grep -qxF "${OBSERVER_BIN}" /etc/shells 2>/dev/null; then
     SHELLS_HAD_OBSERVER=1
 fi
 CHSH_MODE="$(stat -c %a /usr/bin/chsh 2>/dev/null || true)"
+PAM_CHSH_WAS_PRESENT=0
+if [[ -e "${PAM_CHSH}" ]]; then
+    PAM_CHSH_WAS_PRESENT=1
+    cp "${PAM_CHSH}" "${SNAP}/pam-chsh"
+fi
 
 # 4. ONE rollback trap covering every later step.
 rollback() {
@@ -123,16 +130,23 @@ rollback() {
     local i
     trap - ERR INT TERM
     set +e  # one failed restore must not abort the rest
+    local agent_restore_failed=0  # agent binary, unit or config not restored: don't restart it
     for i in "${!PREV_USERS[@]}"; do
-        usermod -s "${PREV_SHELLS[$i]}" "${PREV_USERS[$i]}" || true
+        usermod -s "${PREV_SHELLS[$i]}" "${PREV_USERS[$i]}" || KEEP_SNAP=1
     done
     if [[ "${SHELLS_HAD_OBSERVER}" -eq 0 ]]; then
         if [[ -f /etc/shells ]]; then
-            sed -i "\#^${OBSERVER_BIN}\$#d" /etc/shells || true
+            sed -i "\#^${OBSERVER_BIN}\$#d" /etc/shells || KEEP_SNAP=1
         fi
     fi
     if [[ -n "${CHSH_MODE}" ]]; then
-        chmod "${CHSH_MODE}" /usr/bin/chsh || true
+        chmod "${CHSH_MODE}" /usr/bin/chsh || KEEP_SNAP=1
+    fi
+    rm -f "${PAM_CHSH}.armadillo.tmp"
+    if [[ "${PAM_CHSH_WAS_PRESENT}" -eq 1 ]]; then
+        cp "${SNAP}/pam-chsh" "${PAM_CHSH}" || KEEP_SNAP=1
+    else
+        rm -f "${PAM_CHSH}" || KEEP_SNAP=1
     fi
     if [[ "${SNIPPET_WAS_PRESENT}" -eq 1 ]]; then
         cp "${SNAP}/sshd-snippet" "${SNIPPET}" || KEEP_SNAP=1
@@ -145,7 +159,7 @@ rollback() {
         rm -f "${USERS_FILE}"
     fi
     if [[ "${CONF_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/observer.conf" "${CONF_FILE}" || KEEP_SNAP=1
+        cp "${SNAP}/observer.conf" "${CONF_FILE}" || { KEEP_SNAP=1; agent_restore_failed=1; }
     else
         rm -f "${CONF_FILE}"
     fi
@@ -156,40 +170,52 @@ rollback() {
         rm -f /usr/local/bin/armadillo-observer
     fi
     if [[ "${AGENT_WAS_PRESENT}" -eq 1 ]]; then
-        atomic_install "${SNAP}/armadillo-agent" /usr/local/bin/armadillo-agent || KEEP_SNAP=1
+        atomic_install "${SNAP}/armadillo-agent" /usr/local/bin/armadillo-agent || { KEEP_SNAP=1; agent_restore_failed=1; }
     else
         rm -f /usr/local/bin/armadillo-agent
     fi
     # Unit file last among the files, then reload, then service state: the
     # service only (re)starts once every artifact is back in place.
     if [[ "${UNIT_WAS_PRESENT}" -eq 1 ]]; then
-        cp "${SNAP}/armadillo-agent.service" "${UNIT_FILE}" || KEEP_SNAP=1
+        cp "${SNAP}/armadillo-agent.service" "${UNIT_FILE}" || { KEEP_SNAP=1; agent_restore_failed=1; }
     else
-        systemctl disable --quiet --now armadillo-agent || true
+        if [[ -e "${UNIT_FILE}" ]]; then  # this run installed it
+            systemctl disable --quiet --now armadillo-agent || KEEP_SNAP=1
+        fi
         rm -f "${UNIT_FILE}"
     fi
-    systemctl daemon-reload || true
+    systemctl daemon-reload || KEEP_SNAP=1
     if [[ "${UNIT_WAS_PRESENT}" -eq 1 ]]; then
         # Never disable/stop an agent that was already enabled/active before
         # this run — restore exactly the previous service state.
         if [[ "${UNIT_WAS_ENABLED}" -eq 1 ]]; then
-            systemctl enable --quiet armadillo-agent || true
+            systemctl enable --quiet armadillo-agent || KEEP_SNAP=1
         else
-            systemctl disable --quiet armadillo-agent || true
+            systemctl disable --quiet armadillo-agent || KEEP_SNAP=1
         fi
-        if [[ "${UNIT_WAS_ACTIVE}" -eq 1 ]]; then
-            systemctl restart armadillo-agent || true  # restart: may be running the new binary
+        if [[ "${UNIT_WAS_ACTIVE}" -eq 1 && "${agent_restore_failed}" -eq 0 ]]; then
+            systemctl restart armadillo-agent || KEEP_SNAP=1  # restart: may be running the new binary
+        elif [[ "${UNIT_WAS_ACTIVE}" -eq 1 ]]; then
+            echo "install: NOT restarting armadillo-agent: its binary, unit or config was not restored" >&2
         else
-            systemctl stop armadillo-agent || true
+            systemctl stop armadillo-agent || KEEP_SNAP=1
         fi
     fi
     # Undo the service account if this run created it.
     if [[ "${ARMADILLO_WAS_PRESENT}" -eq 0 ]]; then
         userdel armadillo || true
     fi
-    systemctl reload sshd || true
+    systemctl reload sshd || KEEP_SNAP=1
     if [[ "${KEEP_SNAP}" -eq 1 ]]; then
         echo "install: a restore FAILED; snapshot kept for manual recovery at ${SNAP}" >&2
+        echo "  Manual recovery: copy back what is in ${SNAP} (absent = did not exist before):" >&2
+        echo "    armadillo-observer, armadillo-agent -> /usr/local/bin/   armadillo-agent.service -> ${UNIT_FILE}" >&2
+        echo "    observer.conf -> ${CONF_FILE}   observed-users -> ${USERS_FILE}" >&2
+        echo "    sshd-snippet -> ${SNIPPET}   pam-chsh -> ${PAM_CHSH}" >&2
+        for i in "${!PREV_USERS[@]}"; do
+            echo "    usermod -s '${PREV_SHELLS[$i]}' '${PREV_USERS[$i]}'" >&2
+        done
+        echo "  then: systemctl daemon-reload; systemctl restart armadillo-agent; systemctl reload sshd" >&2
     fi
     exit 1
 }
@@ -260,7 +286,19 @@ systemctl reload sshd
 if [[ "${SHELLS_HAD_OBSERVER}" -eq 0 ]]; then
     echo "${OBSERVER_BIN}" >> /etc/shells
 fi
-chmod u-s /usr/bin/chsh
+# chsh: PAM lets only root through (PAM files are %config(noreplace), so this survives
+# package updates); dropping setuid as well is undone by updates, hence belt and braces.
+if ! grep -qxF "${PAM_MARK}" "${PAM_CHSH}" 2>/dev/null; then
+    {
+        printf '%s\n' "${PAM_MARK}" "auth       sufficient   pam_rootok.so" "auth       required     pam_deny.so"
+        if [[ -e "${PAM_CHSH}" ]]; then cat "${PAM_CHSH}"; fi
+    } > "${PAM_CHSH}.armadillo.tmp"
+    chmod 0644 "${PAM_CHSH}.armadillo.tmp"
+    mv -f "${PAM_CHSH}.armadillo.tmp" "${PAM_CHSH}"
+fi
+if [[ -e /usr/bin/chsh ]]; then
+    chmod u-s /usr/bin/chsh
+fi
 for user in "$@"; do
     usermod -s "${OBSERVER_BIN}" "${user}"
 done
