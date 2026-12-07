@@ -36,12 +36,15 @@ pub fn signalMask() posix.sigset_t {
 /// `kill_after_ms`, then reap. Nothing is recorded, so the status is not returned.
 pub fn hangupAndReap(child: posix.pid_t) void {
     // Already reaped by the relay (its pid may be reused): signal nothing.
-    if (c.waitpid(child, null, c.W.NOHANG) != 0) return;
+    while (true) switch (pollChild(child)) {
+        .reaped => return,
+        .retry => {},
+        .alive => break,
+    };
     _ = c.kill(-child, .HUP);
     const deadline = monoMs() + kill_after_ms;
     while (true) {
-        const r = c.waitpid(child, null, c.W.NOHANG);
-        if (r == child or (r < 0 and posix.errno(r) != .INTR)) return;
+        if (pollChild(child) == .reaped) return;
         if (monoMs() >= deadline) {
             _ = c.kill(-child, .KILL);
             _ = c.waitpid(child, null, 0);
@@ -49,6 +52,30 @@ pub fn hangupAndReap(child: posix.pid_t) void {
         }
         _ = c.poll(undefined, 0, 10);
     }
+}
+
+const WaitResult = enum { reaped, alive, retry };
+
+/// `waitpid(child, WNOHANG)`, classified; an unexpected error is logged.
+fn pollChild(child: posix.pid_t) WaitResult {
+    const r = c.waitpid(child, null, c.W.NOHANG);
+    const e: posix.E = if (r < 0) posix.errno(r) else .SUCCESS;
+    const w = classifyWait(r, e);
+    if (w == .alive and r < 0) {
+        const msg = "armadillo-observer: waitpid failed; hanging up the shell\r\n";
+        _ = c.write(2, msg, msg.len);
+    }
+    return w;
+}
+
+fn classifyWait(rc: posix.pid_t, err: posix.E) WaitResult {
+    if (rc > 0) return .reaped;
+    if (rc == 0) return .alive;
+    return switch (err) {
+        .INTR => .retry,
+        .CHILD => .reaped, // already reaped by the relay
+        else => .alive, // unknown: hang up and escalate rather than leave the shell running
+    };
 }
 
 pub fn monoMs() u64 {
@@ -281,4 +308,12 @@ fn writeAll(fd: posix.fd_t, data: []const u8) void {
 test "relay: exit status code" {
     try std.testing.expectEqual(@as(u8, 7), (ExitStatus{ .exit = 7, .signal = null }).code());
     try std.testing.expectEqual(@as(u8, 137), (ExitStatus{ .exit = null, .signal = 9 }).code());
+}
+
+test "relay: classifyWait covers every waitpid outcome" {
+    try std.testing.expectEqual(WaitResult.reaped, classifyWait(42, .SUCCESS));
+    try std.testing.expectEqual(WaitResult.alive, classifyWait(0, .SUCCESS));
+    try std.testing.expectEqual(WaitResult.retry, classifyWait(-1, .INTR));
+    try std.testing.expectEqual(WaitResult.reaped, classifyWait(-1, .CHILD));
+    try std.testing.expectEqual(WaitResult.alive, classifyWait(-1, .INVAL));
 }
