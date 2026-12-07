@@ -501,9 +501,11 @@ pub const Observer = struct {
 
 /// A stand-in agent on `path`: accepts one connection, sends `ok\n`, and stores every byte it
 /// reads, on a thread of its own. `slow` sleeps 20 ms after each read of at most 64 KiB;
-/// `close_after_first_line` closes the connection once the first line (`start`) has arrived.
+/// `close_after_first_line` closes the connection once the first line (`start`) has arrived;
+/// `stall_then_close` stops reading after the first line, waits 500 ms and closes, leaving
+/// what arrived meanwhile unread (the observer's later sends then fail).
 pub const FakeAgent = struct {
-    pub const Mode = enum { slow, close_after_first_line };
+    pub const Mode = enum { slow, close_after_first_line, stall_then_close };
 
     st: *State,
 
@@ -560,6 +562,11 @@ pub const FakeAgent = struct {
                     _ = std.c.nanosleep(&ts, null);
                 },
                 .close_after_first_line => if (std.mem.indexOfScalar(u8, got, '\n') != null) return,
+                .stall_then_close => if (std.mem.indexOfScalar(u8, got, '\n') != null) {
+                    const ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000_000 };
+                    _ = std.c.nanosleep(&ts, null);
+                    return;
+                },
             }
         }
     }

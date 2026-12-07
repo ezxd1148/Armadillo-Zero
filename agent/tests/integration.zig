@@ -864,7 +864,16 @@ test "observer_slow_agent_pauses_not_kills" {
     defer ob.deinit();
 
     try ob.send("head -c 3000000 /dev/zero | base64 -w 76; echo done-'az'\r");
-    try ob.expect("done-az", 30000);
+    const deadline = harness.nowMs() + 30000;
+    var scanned: usize = 0;
+    while (std.mem.indexOfPos(u8, ob.transcript.items, scanned, "done-az") == null) {
+        scanned = ob.transcript.items.len -| ("done-az".len - 1);
+        if (harness.nowMs() >= deadline or !try ob.pump(100)) return error.Timeout;
+        // Records carry the output base64-encoded (>= 4/3 of its size). Unless the observer stops
+        // reading at the 1 MiB queue cap, the terminal runs far ahead of the slow agent; the
+        // second MiB is slack for the socket buffer.
+        try testing.expect(ob.transcript.items.len * 4 / 3 <= fa.bytesReceived() + (1 << 20) + (512 << 10));
+    }
     try ob.send("exit\r");
     try testing.expectEqual(@as(u8, 0), try ob.wait(10000));
 
@@ -898,7 +907,8 @@ test "observer_agent_disconnect_ends_session" {
 
     // The cut lands right after `start`, maybe before the shell runs anything: the /proc scan,
     // not a command's timing, proves the shell is gone.
-    try ob.expect(disconnected ++ "\r\n", 5000);
+    // The prompt (`az$ `) may be on screen without a newline: the message must start a line.
+    try ob.expect("\r\n" ++ disconnected ++ "\r\n", 5000);
     try testing.expectEqual(@as(u8, 1), try ob.wait(5000));
     try waitNoProcWith("cut-pty");
 }
@@ -918,4 +928,23 @@ test "observer_agent_disconnect_ends_file_transfer" {
     try testing.expect(std.mem.indexOf(u8, r.stderr, disconnected ++ "\n") != null);
     try testing.expect(std.mem.indexOf(u8, r.stdout, "finished") == null);
     try waitNoProcWith("cut-sftp");
+}
+
+test "observer_agent_disconnect_after_child_exit_fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sock = try fakeSock(a, "fa-cut-late");
+    var fa = try harness.FakeAgent.start(testing.allocator, sock, .stall_then_close);
+    defer fa.stop();
+    try harness.writeConfig(sock, "/bin/bash");
+
+    // 600 kB fits the observer's 1 MiB queue, so the child exits at once, long before the agent
+    // hangs up 500 ms later. The records past the socket buffer, `end` among them, are still
+    // queued then: the final flush fails and the child's exit 3 must not be reported.
+    const r = try harness.runPiped(a, &.{ "x", "-c", "head -c 600000 /dev/zero; exit 3" }, try sessionEnv(a, &.{}), "");
+    try testing.expectEqual(@as(u8, 1), r.code);
+    try testing.expectEqual(@as(usize, 600000), r.stdout.len);
+    try testing.expect(std.mem.indexOf(u8, r.stderr, disconnected ++ "\n") != null);
+    try testing.expect(std.mem.indexOf(u8, fa.received(), "\"type\":\"end\"") == null);
 }

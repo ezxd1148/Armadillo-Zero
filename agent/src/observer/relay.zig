@@ -35,6 +35,8 @@ pub fn signalMask() posix.sigset_t {
 /// For the caller's error path: SIGHUP to the shell's process group, SIGKILL after
 /// `kill_after_ms`, then reap. Nothing is recorded, so the status is not returned.
 pub fn hangupAndReap(child: posix.pid_t) void {
+    // Already reaped by the relay (its pid may be reused): signal nothing.
+    if (c.waitpid(child, null, c.W.NOHANG) != 0) return;
     _ = c.kill(-child, .HUP);
     const deadline = monoMs() + kill_after_ms;
     while (true) {
@@ -65,16 +67,17 @@ const kill_after_ms = 2000;
 const flush_cap_ms = 2000;
 
 /// Relays stdin -> master and master -> stdout + `out` until the child exits, then
-/// drains the master, queues `end` and flushes (best effort, <= 2 s). stdin bytes only
-/// ever go to the master. Errors only while the child is alive (the caller reaps it).
+/// drains the master, queues `end` and flushes it (<= 2 s). stdin bytes only ever go to the
+/// master. Any error, including a recorder hangup or failed flush after the child exited
+/// (the session record is then incomplete), leaves the child for the caller to reap.
 pub fn run(master: posix.fd_t, child: posix.pid_t, sock: posix.fd_t, out: *OutBuf, t0_ms: u64) !ExitStatus {
     return relay(.{ .pty = master, .input = master, .srcs = .{ master, -1 } }, child, sock, out, t0_ms);
 }
 
 /// `run` without a PTY: stdin -> `child_stdin` (closed when our stdin ends), `child_stdout`
 /// -> our stdout and `child_stderr` -> our stderr, both also into `out`. `out == null`
-/// records nothing (file transfer): no records, not even `end`. The child must lead its
-/// own process group (hangup signals `-child`).
+/// records nothing (file transfer): no records, not even `end`; a recorder hangup is still an
+/// error. The child must lead its own process group (hangup signals `-child`).
 pub fn runPiped(child: posix.pid_t, child_stdin: posix.fd_t, child_stdout: posix.fd_t, child_stderr: posix.fd_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u64) !ExitStatus {
     return relay(.{ .pty = null, .input = child_stdin, .srcs = .{ child_stdout, child_stderr } }, child, sock, out, t0_ms);
 }
@@ -211,10 +214,7 @@ fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u6
             // The agent never sends after `ok`: stray bytes are dropped, EOF or an error is a hangup.
             var junk: [64]u8 = undefined;
             const n = c.recv(sock, &junk, junk.len, linux.MSG.DONTWAIT);
-            if (n == 0 or n < 0 and posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) {
-                if (status == null) return error.RecorderDisconnected;
-                break;
-            }
+            if (n == 0 or n < 0 and posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) return error.RecorderDisconnected;
         }
         if (queued and fds[4].revents & c.POLL.OUT != 0) {
             const o = out.?;
@@ -222,10 +222,7 @@ fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u6
             const n = c.send(sock, q.ptr, q.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
             if (n > 0) {
                 o.consume(@intCast(n));
-            } else if (posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) {
-                if (status == null) return error.RecorderDisconnected;
-                break;
-            }
+            } else if (posix.errno(n) != .AGAIN and posix.errno(n) != .INTR) return error.RecorderDisconnected;
         }
 
         // Non-blocking: the loop keeps draining the master until SIGCHLD reports the exit.
@@ -240,7 +237,7 @@ fn relay(io: Fds, child: posix.pid_t, sock: posix.fd_t, out: ?*OutBuf, t0_ms: u6
     const st = status.?;
     if (out) |o| {
         try o.addEnd(st.exit, st.signal, monoMs() -| t0_ms);
-        _ = flush(sock, o);
+        if (!flush(sock, o)) return error.RecorderDisconnected;
     }
     return st;
 }

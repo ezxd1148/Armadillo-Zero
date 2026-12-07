@@ -20,7 +20,11 @@ pub fn main(init: std.process.Init) u8 {
     return run(init) catch |err| {
         switch (err) {
             error.RecorderUnavailable => _ = c.write(2, refused, refused.len),
-            error.RecorderDisconnected => _ = c.write(2, disconnected, disconnected.len),
+            error.RecorderDisconnected => {
+                // A prompt may be on screen without a newline: start the message on a line of its own.
+                if (c.isatty(2) == 1) _ = c.write(2, "\r\n", 2);
+                _ = c.write(2, disconnected, disconnected.len);
+            },
             else => std.debug.print("armadillo-observer: {s}\n", .{@errorName(err)}),
         }
         return 1;
@@ -102,7 +106,7 @@ fn run(init: std.process.Init) !u8 {
     };
     if (transfer) {
         try out.addEnd(status.exit, status.signal, relay.monoMs() -| t0);
-        _ = relay.flush(sock, &out);
+        if (!relay.flush(sock, &out)) return error.RecorderDisconnected;
     }
     return status.code();
 }
