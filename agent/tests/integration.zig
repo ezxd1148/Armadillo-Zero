@@ -1120,3 +1120,25 @@ test "agent_fails_closed_when_spool_file_unrecoverable" {
     try expectRefused(&child);
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, sock, .{}));
 }
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: c_uint) c_int;
+
+test "agent_fails_closed_on_non_regular_session_file" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const spool = try spoolPathFor(a, "agent-fifo");
+    const sock = try std.fmt.allocPrint(a, "{s}.sock", .{spool[0 .. spool.len - "-spool".len]});
+    std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    try std.Io.Dir.createDirAbsolute(io, spool, @fromBackingInt(@intCast(0o700)));
+    try std.Io.Dir.cwd().setFilePermissions(io, spool, @fromBackingInt(@intCast(0o700)), .{});
+    defer std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, std.fmt.allocPrint(a, "{s}.lock", .{sock}) catch sock) catch {};
+    const fifo = try std.fmt.allocPrintSentinel(a, "{s}/x.ndjson", .{spool}, 0);
+    try testing.expectEqual(@as(c_int, 0), mkfifo(fifo.ptr, 0o600));
+    std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    var child = try spawnAgent(a, sock, spool);
+    try expectRefused(&child);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, sock, .{}));
+}

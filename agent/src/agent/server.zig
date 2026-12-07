@@ -19,7 +19,12 @@ const Conn = struct {
     sess: session.Session,
     dirty: bool = false,
     last_sync: i64 = 0,
+    /// After a failed fsync, no retry before this time (avoids a retry storm under sustained data).
+    next_retry: i64 = 0,
 };
+
+/// A closed session whose final fsync failed; its file stays open until a retry succeeds.
+const Pending = struct { file: c_int, sid: [32]u8, next_retry: i64 };
 
 fn nowMs() i64 {
     var ts: c.timespec = undefined;
@@ -30,11 +35,34 @@ fn nowMs() i64 {
 /// Tests replace this to inject fsync failures.
 var sync_fn: *const fn (c_int) callconv(.c) c_int = c.fsync;
 
-/// A failed fsync leaves the file dirty (and last_sync stale), so the next tick retries it.
-fn syncConn(conn: *Conn, now: i64) void {
-    if (sync_fn(conn.file) != 0) return log("session {s}: fsync failed; will retry", .{conn.sess.sid});
+/// A failed fsync leaves the file dirty and defers the retry by 1 s. Returns whether the file is durable.
+fn syncConn(conn: *Conn, now: i64) bool {
+    if (now < conn.next_retry) return false;
+    if (sync_fn(conn.file) != 0) {
+        log("session {s}: fsync failed; will retry", .{conn.sess.sid});
+        conn.next_retry = now + 1000;
+        return false;
+    }
     conn.dirty = false;
     conn.last_sync = now;
+    return true;
+}
+
+/// Retries due pending syncs; a durable file is closed and dropped.
+fn retryPending(list: *std.ArrayList(Pending), now: i64) void {
+    var i = list.items.len;
+    while (i > 0) {
+        i -= 1;
+        const p = &list.items[i];
+        if (now < p.next_retry) continue;
+        if (sync_fn(p.file) != 0) {
+            log("session {s}: fsync failed after close; will retry", .{p.sid});
+            p.next_retry = now + 1000;
+            continue;
+        }
+        _ = c.close(p.file);
+        _ = list.swapRemove(i);
+    }
 }
 
 const Statvfs = extern struct { bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64, rest: [16]u64 };
@@ -62,12 +90,17 @@ const Last = struct {
 fn markIfOpen(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !void {
     var pb: [std.fs.max_path_bytes:0]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&pb, "{s}/{s}", .{ dir, name }, 0) catch return error.NameTooLong;
-    const fd = c.open(path.ptr, .{ .ACCMODE = .RDWR, .APPEND = true, .CLOEXEC = true });
+    // NONBLOCK so a FIFO cannot hang the open; anything but a regular file then fails closed.
+    const fd = c.open(path.ptr, .{ .ACCMODE = .RDWR, .APPEND = true, .CLOEXEC = true, .NONBLOCK = true });
     if (fd < 0) return error.SpoolOpenFailed;
     defer _ = c.close(fd);
+    var stx: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx)) != .SUCCESS) return error.StatFailed;
+    if (stx.mode & linux.S.IFMT != linux.S.IFREG) return error.NotRegularFile;
     var tail: [128 * 1024]u8 = undefined;
     const end = c.lseek(fd, 0, c.SEEK.END);
-    if (end <= 0) return log("empty session file {s} left as-is", .{name});
+    if (end < 0) return error.SeekFailed;
+    if (end == 0) return log("empty session file {s} left as-is", .{name});
     const start: i64 = @max(0, end - tail.len);
     const n = c.pread(fd, &tail, tail.len, start);
     if (n <= 0) return error.ReadFailed;
@@ -102,7 +135,15 @@ fn markInterrupted(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
         return error.SpoolScanFailed;
     };
     defer _ = c.closedir(d);
-    while (readdir(d)) |ent| {
+    while (true) {
+        c._errno().* = 0;
+        const ent = readdir(d) orelse {
+            if (c._errno().* != 0) {
+                log("cannot read {s}: errno {d}", .{ dir, c._errno().* });
+                return error.SpoolScanFailed;
+            }
+            break;
+        };
         const name = std.mem.sliceTo(&ent.name, 0);
         if (!std.mem.endsWith(u8, name, ".ndjson")) continue;
         markIfOpen(gpa, dir, name) catch |e| {
@@ -218,9 +259,24 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
 }
 
 fn closeConn(conn: *Conn) void {
-    conn.sess.deinit();
     _ = c.close(conn.file);
+    closeSocket(conn);
+}
+
+/// Releases everything but the spool file.
+fn closeSocket(conn: *Conn) void {
+    conn.sess.deinit();
     _ = c.close(conn.fd);
+}
+
+/// Closes a dropped connection; if its final fsync failed the file moves to `pending` for retries.
+fn finishConn(gpa: std.mem.Allocator, conn: *Conn, pending: *std.ArrayList(Pending), now: i64) void {
+    if (syncConn(conn, now)) return closeConn(conn);
+    pending.append(gpa, .{ .file = conn.file, .sid = conn.sess.sid, .next_retry = conn.next_retry }) catch {
+        log("session {s}: out of memory; closing without a durable sync", .{conn.sess.sid});
+        return closeConn(conn);
+    };
+    closeSocket(conn);
 }
 
 fn closeEnvelope(sess: *session.Session, out: *std.Io.Writer, tsb: *[24]u8, reason: session.Reason) !void {
@@ -284,6 +340,7 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
     const listen_fd = try listenSocket(opts.socket_path);
     var conns: std.ArrayList(Conn) = .empty;
     var pfds: std.ArrayList(c.pollfd) = .empty;
+    var pending: std.ArrayList(Pending) = .empty;
     while (true) {
         pfds.clearRetainingCapacity();
         try pfds.append(gpa, .{ .fd = listen_fd, .events = c.POLL.IN, .revents = 0 });
@@ -291,9 +348,12 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         var any_dirty = false;
         for (conns.items) |cn| any_dirty = any_dirty or cn.dirty;
         // Wake within a second while data awaits its periodic fsync.
-        if (c.poll(pfds.items.ptr, @intCast(pfds.items.len), if (any_dirty) 1000 else -1) < 0) continue;
+        if (c.poll(pfds.items.ptr, @intCast(pfds.items.len), if (any_dirty or pending.items.len > 0) 1000 else -1) < 0) continue;
         const now = nowMs();
-        for (conns.items) |*cn| if (cn.dirty and now - cn.last_sync >= 1000) syncConn(cn, now);
+        retryPending(&pending, now);
+        for (conns.items) |*cn| if (cn.dirty and now - cn.last_sync >= 1000) {
+            _ = syncConn(cn, now);
+        };
         // Conns first (backwards, so swapRemove is safe); new accepts get appended afterwards.
         var i = conns.items.len;
         while (i > 0) {
@@ -303,9 +363,11 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
             const drop = serve(gpa, cn);
             cn.dirty = true;
             // The end/abnormal_end that closes a session is made durable at once.
-            if (drop or cn.sess.ended or now - cn.last_sync >= 1000) syncConn(cn, now);
+            if (!drop and (cn.sess.ended or now - cn.last_sync >= 1000)) {
+                _ = syncConn(cn, now);
+            }
             if (drop) {
-                closeConn(&conns.items[i]);
+                finishConn(gpa, cn, &pending, now);
                 _ = conns.swapRemove(i);
             }
         }
@@ -365,12 +427,45 @@ test "failed_fsync_keeps_file_dirty_and_retries" {
     defer log_sink = null;
     var conn: Conn = .{ .fd = -1, .file = -1, .sess = .init(std.testing.allocator, "0123456789abcdef0123456789abcdef".*, 1, 2), .dirty = true, .last_sync = 5 };
     defer conn.sess.deinit();
-    syncConn(&conn, 2000);
+    try std.testing.expect(!syncConn(&conn, 2000));
     try std.testing.expect(conn.dirty);
+    try std.testing.expect(!syncConn(&conn, 2500)); // inside the retry backoff: not attempted
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, logw.buffered(), "fsync failed"));
     try std.testing.expectEqual(@as(i64, 5), conn.last_sync);
     try std.testing.expect(std.mem.indexOf(u8, logw.buffered(), "0123456789abcdef0123456789abcdef: fsync failed; will retry") != null);
     T.fail = false;
-    syncConn(&conn, 3000);
+    try std.testing.expect(syncConn(&conn, 3000));
     try std.testing.expect(!conn.dirty);
     try std.testing.expectEqual(@as(i64, 3000), conn.last_sync);
+}
+
+test "failed_sync_on_close_is_retried_then_file_closed" {
+    const T = struct {
+        var fail = true;
+        fn sync(_: c_int) callconv(.c) c_int {
+            return if (fail) -1 else 0;
+        }
+    };
+    const prev = sync_fn;
+    sync_fn = T.sync;
+    defer sync_fn = prev;
+    var logbuf: [512]u8 = undefined;
+    var logw: std.Io.Writer = .fixed(&logbuf);
+    log_sink = &logw;
+    defer log_sink = null;
+    const gpa = std.testing.allocator;
+    const sid = "0123456789abcdef0123456789abcdef";
+    var conn: Conn = .{ .fd = -1, .file = -1, .sess = .init(gpa, sid.*, 1, 2), .dirty = true };
+    var pending: std.ArrayList(Pending) = .empty;
+    defer pending.deinit(gpa);
+    finishConn(gpa, &conn, &pending, 1000);
+    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+    retryPending(&pending, 1500); // backoff not over
+    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+    retryPending(&pending, 2100); // fails again
+    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, logw.buffered(), sid ++ ": fsync failed after close") != null);
+    T.fail = false;
+    retryPending(&pending, 3200);
+    try std.testing.expectEqual(@as(usize, 0), pending.items.len);
 }
