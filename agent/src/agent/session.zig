@@ -2,7 +2,7 @@ const std = @import("std");
 
 const testing = std.testing;
 
-pub const Reason = enum { disconnect, invalid, agent_restart };
+pub const Reason = enum { disconnect, invalid, agent_restart, disk_full };
 pub const max_line = 64 * 1024;
 
 const Writer = std.Io.Writer;

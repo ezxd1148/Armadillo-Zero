@@ -1163,6 +1163,48 @@ test "agent_connection_cap" {
     try testing.expect(std.mem.indexOf(u8, try ag.stderrText(a), "connection limit") != null);
 }
 
+test "agent_per_uid_cap" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // max(4, 16/8) = 4 concurrent sessions per uid, well under the global cap.
+    var ag = try harness.Agent.start(testing.allocator, "agent-uid-cap", &.{ "--max-conns", "16" });
+    defer ag.stop();
+    var fds: [5]std.posix.fd_t = undefined;
+    for (&fds) |*fd| fd.* = try harness.connectRaw(ag.socketPath());
+    defer for (fds) |fd| {
+        _ = c.close(fd);
+    };
+    for (fds[0..4]) |fd| try readOk(fd);
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), c.read(fds[4], &b, 1));
+    try testing.expect(std.mem.indexOf(u8, try ag.stderrText(a), "per-uid limit") != null);
+}
+
+test "agent_drops_connection_without_start" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "agent-no-start", &.{});
+    defer ag.stop();
+    const fd = try harness.connectRaw(ag.socketPath());
+    defer _ = c.close(fd);
+    try readOk(fd);
+    try sendAll(fd, "{\"v\":1,"); // a partial line is not a start
+    var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    const t0 = harness.nowMs();
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 8000));
+    try testing.expect(harness.nowMs() - t0 >= 4500);
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), c.read(fd, &b, 1)); // dropped
+    const lines = try ag.waitLines(a, 2);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    const err = lines[0].object.get("agent").?.object;
+    try testing.expectEqualStrings("error", err.get("type").?.string);
+    try testing.expectEqualStrings("no start within 5s", err.get("detail").?.string);
+    try testing.expect(lastEnvelopeIsAbnormal(lines, "invalid"));
+}
+
 test "agent_disk_threshold_refuses" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

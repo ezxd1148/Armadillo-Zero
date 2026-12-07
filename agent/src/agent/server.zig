@@ -21,10 +21,14 @@ const Conn = struct {
     last_sync: i64 = 0,
     /// After a failed fsync, no retry before this time (avoids a retry storm under sustained data).
     next_retry: i64 = 0,
+    /// Monotonic accept time; a connection without a valid `start` by `start_timeout_ms` is dropped.
+    accepted: i64 = 0,
 };
 
+const start_timeout_ms = 5000;
+
 /// A closed session whose final fsync failed; its file stays open until a retry succeeds.
-const Pending = struct { file: c_int, sid: [32]u8, next_retry: i64 };
+const Pending = struct { file: c_int, sid: [32]u8, next_retry: i64, uid: u32 };
 
 fn nowMs() i64 {
     var ts: c.timespec = undefined;
@@ -69,6 +73,17 @@ fn retryPending(list: *std.ArrayList(Pending), now: i64) void {
 const Statvfs = extern struct { bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64, rest: [16]u64 };
 extern "c" fn statvfs(path: [*:0]const u8, buf: *Statvfs) c_int;
 extern "c" fn readdir(dir: *c.DIR) ?*c.dirent;
+
+extern "c" fn fstatvfs(fd: c_int, buf: *Statvfs) c_int;
+
+/// Free bytes on the filesystem holding `fd`; null if fstatvfs fails. Tests replace it.
+var free_fn: *const fn (c_int) ?u64 = fdFreeBytes;
+
+fn fdFreeBytes(fd: c_int) ?u64 {
+    var sv: Statvfs = undefined;
+    if (fstatvfs(fd, &sv) != 0) return null;
+    return std.math.mul(u64, sv.bavail, sv.frsize) catch std.math.maxInt(u64);
+}
 
 /// Free bytes available to unprivileged writers; null if statvfs fails.
 fn freeBytes(dir: [:0]const u8) ?u64 {
@@ -223,12 +238,25 @@ fn recvNow(buf: *[24]u8) []const u8 {
 }
 
 fn refuse(fd: c_int, comptime fmt: []const u8, args: anytype) void {
+    log(fmt, args); // before close, so the reason is logged once the client sees EOF
     _ = c.close(fd);
-    log(fmt, args);
 }
 
 fn atCapacity(active: usize, pending: usize, max: u16) bool {
     return active + pending >= max;
+}
+
+/// One uid (any local account can connect) may hold at most this many sessions, so it
+/// cannot exhaust the global cap and lock observed users out.
+fn perUidCap(max: u16) usize {
+    return @max(4, max / 8);
+}
+
+fn uidAtCapacity(conns: []const Conn, pending: []const Pending, uid: u32, max: u16) bool {
+    var n: usize = 0;
+    for (conns) |cn| n += @intFromBool(cn.sess.uid == uid);
+    for (pending) |p| n += @intFromBool(p.uid == uid);
+    return n >= perUidCap(max);
 }
 
 fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, conns: *std.ArrayList(Conn), pending: *std.ArrayList(Pending), opts: Options) !void {
@@ -244,6 +272,7 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
     var cred: extern struct { pid: i32, uid: u32, gid: u32 } = undefined;
     var len: c.socklen_t = @sizeOf(@TypeOf(cred));
     if (c.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, &cred, &len) != 0) return error.PeerCredFailed;
+    if (uidAtCapacity(conns.items, pending.items, cred.uid, opts.max_conns)) return refuse(fd, "per-uid limit {d} reached for uid {d}; refusing", .{ perUidCap(opts.max_conns), cred.uid });
 
     var raw: [16]u8 = undefined;
     if (c.getrandom(&raw, raw.len, 0) != raw.len) return error.RandomFailed;
@@ -256,7 +285,7 @@ fn accept(gpa: std.mem.Allocator, listen_fd: c_int, spool_fd_dir: []const u8, co
     errdefer _ = c.close(file);
     // Room for every open session to be parked in `pending` later, so closing can never fail for memory.
     try pending.ensureTotalCapacity(gpa, pending.items.len + conns.items.len + 1);
-    try conns.append(gpa, .{ .fd = fd, .file = file, .sess = .init(gpa, sid, cred.uid, cred.pid) });
+    try conns.append(gpa, .{ .fd = fd, .file = file, .sess = .init(gpa, sid, cred.uid, cred.pid), .accepted = nowMs() });
     // From here conns owns both descriptors; the errdefers above no longer apply (nothing below returns an error).
     writeAll(fd, "ok\n") catch |e| {
         closeConn(&conns.items[conns.items.len - 1]);
@@ -284,7 +313,7 @@ fn finishConn(conn: *Conn, pending: *std.ArrayList(Pending), now: i64) !void {
         log("session {s}: cannot retain unsynced file; exiting", .{conn.sess.sid});
         return error.CannotRetainSession;
     }
-    pending.appendAssumeCapacity(.{ .file = conn.file, .sid = conn.sess.sid, .next_retry = conn.next_retry });
+    pending.appendAssumeCapacity(.{ .file = conn.file, .sid = conn.sess.sid, .next_retry = conn.next_retry, .uid = conn.sess.uid });
     closeSocket(conn);
 }
 
@@ -297,8 +326,26 @@ fn closeWith(sess: *session.Session, out: *std.Io.Writer, tsb: *[24]u8, reason: 
     closeEnvelope(sess, out, tsb, reason) catch |e| log("session {s}: close: {s}", .{ sess.sid, @errorName(e) });
 }
 
+/// Ends a session the agent gives up on: an `error` with `detail`, then `abnormal_end` with
+/// `reason`. The caller drops the connection.
+fn abandon(gpa: std.mem.Allocator, conn: *Conn, reason: session.Reason, detail: []const u8) void {
+    var tsb: [24]u8 = undefined;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    log("session {s}: {s}; dropping", .{ conn.sess.sid, detail });
+    session.writeAgentEvent(&out.writer, &conn.sess.sid, conn.sess.uid, conn.sess.pid, recvNow(&tsb), "error", .{ "detail", detail }) catch {};
+    closeWith(&conn.sess, &out.writer, &tsb, reason);
+    writeAll(conn.file, out.written()) catch |e| log("session {s}: spool write: {s}", .{ conn.sess.sid, @errorName(e) });
+}
+
 /// Reads and feeds one connection; returns true when it must be dropped.
-fn serve(gpa: std.mem.Allocator, conn: *Conn) bool {
+fn serve(gpa: std.mem.Allocator, conn: *Conn, min_free: u64) bool {
+    // Stop appending before the spool filesystem fills (it is shared with /var).
+    const free = free_fn(conn.file);
+    if (free == null or free.? < min_free) {
+        abandon(gpa, conn, .disk_full, "spool free space below minimum");
+        return true;
+    }
     var buf: [16 * 1024]u8 = undefined;
     var tsb: [24]u8 = undefined;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -357,7 +404,17 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         var any_dirty = false;
         for (conns.items) |cn| any_dirty = any_dirty or cn.dirty;
         // Wake within a second while data awaits its periodic fsync.
-        if (c.poll(pfds.items.ptr, @intCast(pfds.items.len), if (any_dirty or pending.items.len > 0) 1000 else -1) < 0) continue;
+        var timeout: i64 = if (any_dirty or pending.items.len > 0) 1000 else -1;
+        const before = nowMs();
+        for (conns.items) |cn| if (!cn.sess.started) {
+            const left = @max(0, cn.accepted + start_timeout_ms - before);
+            timeout = if (timeout < 0) left else @min(timeout, left);
+        };
+        if (c.poll(pfds.items.ptr, @intCast(pfds.items.len), @intCast(timeout)) < 0) {
+            if (std.posix.errno(-1) == .INTR) continue;
+            log("poll: errno {d}; exiting", .{c._errno().*});
+            return error.PollFailed;
+        }
         const now = nowMs();
         retryPending(&pending, now);
         for (conns.items) |*cn| if (cn.dirty and now - cn.last_sync >= 1000) {
@@ -367,9 +424,15 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         var i = conns.items.len;
         while (i > 0) {
             i -= 1;
-            if (pfds.items[i + 1].revents == 0) continue;
             const cn = &conns.items[i];
-            const drop = serve(gpa, cn);
+            const ready = pfds.items[i + 1].revents != 0;
+            const late = !cn.sess.started and now - cn.accepted >= start_timeout_ms;
+            if (!ready and !late) continue;
+            var drop = if (ready) serve(gpa, cn, opts.min_free_bytes) else false;
+            if (!drop and !cn.sess.started and now - cn.accepted >= start_timeout_ms) {
+                abandon(gpa, cn, .invalid, "no start within 5s");
+                drop = true;
+            }
             cn.dirty = true;
             // The end/abnormal_end that closes a session is made durable at once.
             if (!drop and (cn.sess.ended or now - cn.last_sync >= 1000)) {
@@ -484,4 +547,53 @@ test "failed_sync_on_close_is_retried_then_file_closed" {
     T.fail = false;
     retryPending(&pending, 3200);
     try std.testing.expectEqual(@as(usize, 0), pending.items.len);
+}
+
+test "per_uid_cap_counts_active_and_pending" {
+    try std.testing.expectEqual(@as(usize, 4), perUidCap(2));
+    try std.testing.expectEqual(@as(usize, 4), perUidCap(64 / 2));
+    try std.testing.expectEqual(@as(usize, 8), perUidCap(64));
+    const gpa = std.testing.allocator;
+    var conns: [3]Conn = undefined;
+    for (&conns, [_]u32{ 7, 7, 8 }) |*cn, uid| cn.* = .{ .fd = -1, .file = -1, .sess = .init(gpa, "0123456789abcdef0123456789abcdef".*, uid, 1) };
+    defer for (&conns) |*cn| cn.sess.deinit();
+    const pend = [_]Pending{ .{ .file = -1, .sid = "0123456789abcdef0123456789abcdef".*, .next_retry = 0, .uid = 7 }, .{ .file = -1, .sid = "0123456789abcdef0123456789abcdef".*, .next_retry = 0, .uid = 7 } };
+    try std.testing.expect(uidAtCapacity(&conns, &pend, 7, 16)); // 2 active + 2 pending = 4
+    try std.testing.expect(!uidAtCapacity(&conns, pend[0..1], 7, 16));
+    try std.testing.expect(!uidAtCapacity(&conns, &pend, 8, 16));
+}
+
+test "low_free_space_mid_session_ends_with_disk_full" {
+    const T = struct {
+        fn none(_: c_int) ?u64 {
+            return 0;
+        }
+    };
+    const prev = free_fn;
+    free_fn = T.none;
+    defer free_fn = prev;
+    var logbuf: [512]u8 = undefined;
+    var logw: std.Io.Writer = .fixed(&logbuf);
+    log_sink = &logw;
+    defer log_sink = null;
+    var sp: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0, &sp));
+    defer _ = c.close(sp[1]);
+    var pipe: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe2(&pipe, .{ .CLOEXEC = true }));
+    defer _ = c.close(pipe[0]);
+    const out_line = "{\"v\":1,\"type\":\"out\",\"seq\":1,\"t\":1,\"data\":\"TEVBSw==\"}\n";
+    try writeAll(sp[1], out_line);
+    var conn: Conn = .{ .fd = sp[0], .file = pipe[1], .sess = .init(std.testing.allocator, "0123456789abcdef0123456789abcdef".*, 1, 2) };
+    conn.sess.started = true;
+    conn.sess.next_seq = 1;
+    try std.testing.expect(serve(std.testing.allocator, &conn, 1));
+    closeConn(&conn);
+    var buf: [1024]u8 = undefined;
+    const n = c.read(pipe[0], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    const got = buf[0..@intCast(n)];
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"rec\"") == null); // the out record was not appended
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"reason\":\"disk_full\"") != null);
 }
