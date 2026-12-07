@@ -745,6 +745,25 @@ test "observer_command_without_tty_recorded" {
     try testing.expectEqual(@as(i64, 3), end.get("exit").?.integer);
 }
 
+test "observer_login_argv0_with_command_runs_command" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-su-c", &.{});
+    defer ag.stop();
+    try harness.writeConfig(ag.socketPath(), "/bin/bash");
+
+    // What `su - u -c cmd` / `runuser -l u -c cmd` exec: a dashed argv[0] plus -c.
+    const cmd = "echo CMD-RAN-$0";
+    const r = try harness.runPiped(a, &.{ "-armadillo-observer", "-c", cmd }, try sessionEnv(a, &.{}), "echo STDIN-SHELL-RAN\n");
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expect(std.mem.indexOf(u8, r.stdout, "CMD-RAN--bash") != null); // login semantics kept
+    try testing.expect(std.mem.indexOf(u8, r.stdout, "STDIN-SHELL-RAN") == null);
+    const lines = try ag.waitEnd(a);
+    try testing.expectEqualStrings(cmd, rec(lines[0]).?.get("cmd").?.string);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, lines), "CMD-RAN--bash") != null);
+}
+
 test "observer_command_with_tty_recorded" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

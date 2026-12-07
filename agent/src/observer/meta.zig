@@ -2,8 +2,8 @@ const std = @import("std");
 
 const testing = std.testing;
 
-/// How the observer was invoked: as a login shell (`argv[0]` starts with `-`)
-/// or as a command (`armadillo-observer -c <cmd>`).
+/// How the observer was invoked: as a command (`<argv0> -c <cmd>`, even with a dashed argv0)
+/// or as a login shell (`argv[0]` starts with `-`, or no arguments).
 pub const Invocation = union(enum) {
     login,
     command: []const u8,
@@ -11,9 +11,10 @@ pub const Invocation = union(enum) {
 
 pub fn parseArgs(args: []const []const u8) error{BadArgs}!Invocation {
     if (args.len == 0) return error.BadArgs;
+    // `su - u -c cmd` execs a dashed argv[0] with -c: the command must still run.
+    if (args.len == 3 and std.mem.eql(u8, args[1], "-c")) return .{ .command = args[2] };
     if (std.mem.startsWith(u8, args[0], "-")) return .login;
     if (args.len == 1) return .login;
-    if (args.len == 3 and std.mem.eql(u8, args[1], "-c")) return .{ .command = args[2] };
     return error.BadArgs;
 }
 
@@ -71,6 +72,11 @@ pub fn fileTransfer(arena: std.mem.Allocator, cmd: []const u8, sftp_server: []co
 test "meta: parseArgs login shell argv0" {
     const inv = try parseArgs(&.{"-armadillo-observer"});
     try testing.expect(inv == .login);
+}
+
+test "meta: parseArgs -c wins over a login argv0" {
+    try testing.expectEqual(Invocation{ .command = "id" }, try parseArgs(&.{ "-x", "-c", "id" }));
+    try testing.expect(try parseArgs(&.{ "-x", "-c" }) == .login);
 }
 
 test "meta: parseArgs plain argv0" {
