@@ -1045,3 +1045,78 @@ test "agent_disk_threshold_refuses" {
     try testing.expectEqual(@as(usize, 0), (try ag.spoolLines(a)).len);
     try testing.expect(std.mem.indexOf(u8, try ag.stderrText(a), "free space") != null);
 }
+
+fn spoolPathFor(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(testing.io, p.dir);
+    return std.fmt.allocPrint(a, "{s}/{s}-spool", .{ p.dir, name });
+}
+
+const open_env = "{\"sid\":\"0123456789abcdef0123456789abcdef\",\"uid\":1000,\"pid\":42,\"recv\":\"2026-12-06T02:14:07.123Z\",\"rec\":{\"v\":1,\"type\":\"start\",\"seq\":0}}\n";
+
+test "agent_second_start_does_not_mark_live_sessions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "agent-second", &.{});
+    defer ag.stop();
+    const fd = try harness.connectRaw(ag.socketPath());
+    defer _ = c.close(fd);
+    try readOk(fd);
+    try sendAll(fd, start_line);
+    _ = try ag.waitLines(a, 1);
+    var other = try spawnAgent(a, ag.socketPath(), ag.spool);
+    try expectRefused(&other);
+    const lines = try ag.spoolLines(a);
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expect(lines[0].object.get("rec") != null);
+    const fd2 = try harness.connectRaw(ag.socketPath());
+    defer _ = c.close(fd2);
+    try readOk(fd2);
+}
+
+test "agent_restart_drops_torn_fragment_and_leaves_empty_files" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const spool = try spoolPathFor(a, "agent-torn");
+    std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    try std.Io.Dir.createDirAbsolute(io, spool, @fromBackingInt(@intCast(0o700)));
+    try std.Io.Dir.cwd().setFilePermissions(io, spool, @fromBackingInt(@intCast(0o700)), .{});
+    const torn = try std.fmt.allocPrint(a, "{s}/0123456789abcdef0123456789abcdef.ndjson", .{spool});
+    const empty = try std.fmt.allocPrint(a, "{s}/empty.ndjson", .{spool});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = torn, .data = open_env ++ "{\"sid\":\"0123456789abcdef0123456789abcdef\",\"ui" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = empty, .data = "" });
+    var ag = try harness.Agent.start(testing.allocator, "agent-torn", &.{});
+    defer ag.stop();
+    const lines = try ag.spoolLines(a);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expect(lines[0].object.get("rec") != null);
+    try testing.expect(lastEnvelopeIsAbnormal(lines, "agent_restart"));
+    try testing.expectEqual(@as(i64, 42), lines[1].object.get("pid").?.integer);
+    try testing.expectEqual(@as(u64, 0), (try std.Io.Dir.cwd().statFile(io, empty, .{})).size);
+    const err = try ag.stderrText(a);
+    try testing.expect(std.mem.indexOf(u8, err, "dropped torn fragment of 45 bytes") != null);
+    try testing.expect(std.mem.indexOf(u8, err, "empty session file empty.ndjson left as-is") != null);
+}
+
+test "agent_fails_closed_when_spool_file_unrecoverable" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const spool = try spoolPathFor(a, "agent-badfile");
+    const sock = try std.fmt.allocPrint(a, "{s}.sock", .{spool[0 .. spool.len - "-spool".len]});
+    std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    try std.Io.Dir.createDirAbsolute(io, spool, @fromBackingInt(@intCast(0o700)));
+    try std.Io.Dir.cwd().setFilePermissions(io, spool, @fromBackingInt(@intCast(0o700)), .{});
+    defer std.Io.Dir.cwd().deleteTree(io, spool) catch {};
+    defer std.Io.Dir.deleteFileAbsolute(io, std.fmt.allocPrint(a, "{s}.lock", .{sock}) catch sock) catch {};
+    // A directory named like a session file cannot be opened for appending (also true as root).
+    try std.Io.Dir.createDirAbsolute(io, try std.fmt.allocPrint(a, "{s}/x.ndjson", .{spool}), @fromBackingInt(@intCast(0o700)));
+    std.Io.Dir.deleteFileAbsolute(io, sock) catch {};
+    var child = try spawnAgent(a, sock, spool);
+    try expectRefused(&child);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, sock, .{}));
+}

@@ -27,8 +27,12 @@ fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
+/// Tests replace this to inject fsync failures.
+var sync_fn: *const fn (c_int) callconv(.c) c_int = c.fsync;
+
+/// A failed fsync leaves the file dirty (and last_sync stale), so the next tick retries it.
 fn syncConn(conn: *Conn, now: i64) void {
-    if (c.fsync(conn.file) != 0) log("session {s}: fsync failed", .{conn.sess.sid});
+    if (sync_fn(conn.file) != 0) return log("session {s}: fsync failed; will retry", .{conn.sess.sid});
     conn.dirty = false;
     conn.last_sync = now;
 }
@@ -63,18 +67,20 @@ fn markIfOpen(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !void {
     defer _ = c.close(fd);
     var tail: [128 * 1024]u8 = undefined;
     const end = c.lseek(fd, 0, c.SEEK.END);
-    if (end <= 0) return;
+    if (end <= 0) return log("empty session file {s} left as-is", .{name});
     const start: i64 = @max(0, end - tail.len);
     const n = c.pread(fd, &tail, tail.len, start);
     if (n <= 0) return error.ReadFailed;
     var data: []const u8 = tail[0..@intCast(n)];
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    // A torn final write (crash mid-line) is terminated so the event starts its own line.
+    // A torn final write (crash mid-line) is cut back to the last newline before the event is appended.
     if (data[data.len - 1] != '\n') {
-        try out.writer.writeByte('\n');
-        data = data[0..(std.mem.lastIndexOfScalar(u8, data, '\n') orelse 0)];
-        if (data.len == 0) return error.NoCompleteLine;
+        const nl = std.mem.lastIndexOfScalar(u8, data, '\n') orelse return error.NoCompleteLine;
+        const keep: usize = nl + 1;
+        if (c.ftruncate(fd, @intCast(@as(usize, @intCast(start)) + keep)) != 0) return error.TruncateFailed;
+        log("session file {s}: dropped torn fragment of {d} bytes", .{ name, data.len - keep });
+        data = data[0..keep];
     }
     data = std.mem.trimEnd(u8, data, "\n");
     const line = data[if (std.mem.lastIndexOfScalar(u8, data, '\n')) |i| i + 1 else 0..];
@@ -89,13 +95,20 @@ fn markIfOpen(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !void {
     if (c.fsync(fd) != 0) return error.FsyncFailed;
 }
 
-fn markInterrupted(gpa: std.mem.Allocator, dir: [:0]const u8) void {
-    const d = c.opendir(dir.ptr) orelse return log("cannot scan {s}", .{dir});
+/// Fails closed: a file that cannot be recovered aborts startup rather than being left unmarked.
+fn markInterrupted(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
+    const d = c.opendir(dir.ptr) orelse {
+        log("cannot scan {s}", .{dir});
+        return error.SpoolScanFailed;
+    };
     defer _ = c.closedir(d);
     while (readdir(d)) |ent| {
         const name = std.mem.sliceTo(&ent.name, 0);
         if (!std.mem.endsWith(u8, name, ".ndjson")) continue;
-        markIfOpen(gpa, dir, name) catch |e| log("restart mark {s}: {s}", .{ name, @errorName(e) });
+        markIfOpen(gpa, dir, name) catch |e| {
+            log("restart mark {s}: {s}", .{ name, @errorName(e) });
+            return error.SpoolRecoveryFailed;
+        };
     }
 }
 
@@ -141,7 +154,6 @@ fn lockSocketPath(path: []const u8) !void {
 }
 
 fn listenSocket(path: []const u8) !c_int {
-    try lockSocketPath(path);
     var pb: [std.fs.max_path_bytes:0]u8 = undefined;
     var tb: [std.fs.max_path_bytes:0]u8 = undefined;
     const final = try cstr(&pb, path);
@@ -266,8 +278,9 @@ pub fn run(gpa: std.mem.Allocator, opts: Options) !noreturn {
         log("spool dir {s} must be a directory owned by uid {d} with mode 0700", .{ opts.spool_dir, c.geteuid() });
         return error.SpoolDirInsecure;
     }
-    // Before listening, so a session cannot be marked while still being recorded.
-    markInterrupted(gpa, dir);
+    // Own the socket path first (another live agent may be recording), then mark, then publish.
+    try lockSocketPath(opts.socket_path);
+    try markInterrupted(gpa, dir);
     const listen_fd = try listenSocket(opts.socket_path);
     var conns: std.ArrayList(Conn) = .empty;
     var pfds: std.ArrayList(c.pollfd) = .empty;
@@ -334,4 +347,30 @@ test "closeWith_logs_failure_and_keeps_serving" {
     closeWith(&sess, &ok, &ts, .disconnect);
     try std.testing.expect(std.mem.indexOf(u8, ok.buffered(), "abnormal_end") != null);
     try std.testing.expectEqualStrings("armadillo-agent: session 0123456789abcdef0123456789abcdef: close: WriteFailed\n", logw.buffered()); // no new log line
+}
+
+test "failed_fsync_keeps_file_dirty_and_retries" {
+    const T = struct {
+        var fail = true;
+        fn sync(_: c_int) callconv(.c) c_int {
+            return if (fail) -1 else 0;
+        }
+    };
+    const prev = sync_fn;
+    sync_fn = T.sync;
+    defer sync_fn = prev;
+    var logbuf: [256]u8 = undefined;
+    var logw: std.Io.Writer = .fixed(&logbuf);
+    log_sink = &logw;
+    defer log_sink = null;
+    var conn: Conn = .{ .fd = -1, .file = -1, .sess = .init(std.testing.allocator, "0123456789abcdef0123456789abcdef".*, 1, 2), .dirty = true, .last_sync = 5 };
+    defer conn.sess.deinit();
+    syncConn(&conn, 2000);
+    try std.testing.expect(conn.dirty);
+    try std.testing.expectEqual(@as(i64, 5), conn.last_sync);
+    try std.testing.expect(std.mem.indexOf(u8, logw.buffered(), "0123456789abcdef0123456789abcdef: fsync failed; will retry") != null);
+    T.fail = false;
+    syncConn(&conn, 3000);
+    try std.testing.expect(!conn.dirty);
+    try std.testing.expectEqual(@as(i64, 3000), conn.last_sync);
 }
