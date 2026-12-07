@@ -49,7 +49,12 @@ fn run(init: std.process.Init) !u8 {
     const mask = relay.signalMask();
     posix.sigprocmask(c.SIG.BLOCK, &mask, null);
 
-    const sock = connectAgent(cfg.socket) catch return error.RecorderUnavailable;
+    const sock = connectAgent(cfg.socket) catch {
+        // Console fail-open: a local console login (SSH_CONNECTION unset) still gets a
+        // working, unrecorded shell. SSH logins are refused (they would be unattributable).
+        if (init.environ_map.get("SSH_CONNECTION") == null) try consoleFailOpen(init, &cfg);
+        return error.RecorderUnavailable;
+    };
     defer _ = c.close(sock);
 
     // Raw mode is a precondition: a cooked outer terminal would echo hidden input and eat Ctrl-C.
@@ -140,6 +145,28 @@ fn spawnPiped(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:
         }
     }
     return .{ .pid = pid, .stdin = ours[0], .stdout = ours[1], .stderr = ours[2] };
+}
+
+/// Console fail-open (agent unreachable, SSH_CONNECTION unset): print the exact banner
+/// to stderr, hand the exec'd shell a clean, unblocked signal mask with default
+/// dispositions, and exec the real shell directly in login form — no relay, no raw mode
+/// (the terminal was never touched). This replaces the current process.
+fn consoleFailOpen(init: std.process.Init, cfg: *const config.Config) !noreturn {
+    const banner = "WARNING: Armadillo Zero recorder unavailable; this session is NOT recorded\n";
+    _ = c.write(2, banner, banner.len);
+    // The signal mask was blocked just before connect; the exec'd shell must get the
+    // default, unblocked mask back. Dispositions were never changed.
+    const empty = posix.sigemptyset();
+    posix.sigprocmask(c.SIG.SETMASK, &empty, null);
+    try init.environ_map.put("SHELL", cfg.shell);
+    const arena = init.arena.allocator();
+    const envp = try init.environ_map.createPosixBlock(arena, .{});
+    const path = try arena.dupeSentinel(u8, cfg.shell, 0);
+    const login_argv = [_:null]?[*:0]const u8{try std.fmt.allocPrintSentinel(arena, "-{s}", .{std.fs.path.basename(cfg.shell)}, 0)};
+    _ = c.execve(path, &login_argv, envp.slice.ptr);
+    const msg = "armadillo-observer: cannot exec shell\n";
+    _ = c.write(2, msg, msg.len);
+    c._exit(127);
 }
 
 fn realMs() i64 {

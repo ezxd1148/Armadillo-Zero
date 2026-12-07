@@ -523,6 +523,24 @@ test "observer_refuses_ssh_login_when_agent_down" {
     try testing.expect(std.mem.indexOf(u8, ob.transcript.items, "az$") == null);
 }
 
+test "observer_console_login_allowed_when_agent_down" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(testing.io, p.dir);
+    const sock = try std.fmt.allocPrint(a, "{s}/console-down.sock", .{p.dir});
+    std.Io.Dir.deleteFileAbsolute(testing.io, sock) catch {};
+    try harness.writeConfig(sock, "/bin/bash");
+    // Same dead socket as the refusal test, but SSH_CONNECTION unset: local console.
+    var ob = try harness.Observer.start(testing.allocator, &.{}, try sessionEnv(a, &.{}), ws80x24);
+    defer ob.deinit();
+    try ob.expect("WARNING: Armadillo Zero recorder unavailable; this session is NOT recorded\r\n", 3000);
+    try ob.send("echo console-'ok'; exit 4\r");
+    try ob.expect("console-ok", 3000);
+    try testing.expectEqual(@as(u8, 4), try ob.wait(2000));
+}
+
 test "observer_hangup_ends_session_cleanly" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
