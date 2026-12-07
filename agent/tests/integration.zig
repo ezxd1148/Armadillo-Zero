@@ -541,6 +541,23 @@ test "observer_console_login_allowed_when_agent_down" {
     try testing.expectEqual(@as(u8, 4), try ob.wait(2000));
 }
 
+test "observer_console_command_allowed_when_agent_down" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try harness.itPaths(a);
+    try std.Io.Dir.cwd().createDirPath(testing.io, p.dir);
+    const sock = try std.fmt.allocPrint(a, "{s}/console-cmd-down.sock", .{p.dir});
+    std.Io.Dir.deleteFileAbsolute(testing.io, sock) catch {};
+    try harness.writeConfig(sock, "/bin/bash");
+    // Non-TTY `-c` command, no SSH_CONNECTION, dead socket: the command itself must run
+    // (fail-open), not a login shell hanging on stdin.
+    const r = try harness.runPiped(a, &.{ "armadillo-observer", "-c", "printf hi; exit 7" }, try sessionEnv(a, &.{}), "");
+    try testing.expectEqual(@as(u8, 7), r.code);
+    try testing.expectEqualStrings("hi", r.stdout);
+    try testing.expect(std.mem.indexOf(u8, r.stderr, "WARNING: Armadillo Zero recorder unavailable; this session is NOT recorded") != null);
+}
+
 test "observer_hangup_ends_session_cleanly" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

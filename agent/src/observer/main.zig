@@ -52,7 +52,7 @@ fn run(init: std.process.Init) !u8 {
     const sock = connectAgent(cfg.socket) catch {
         // Console fail-open: a local console login (SSH_CONNECTION unset) still gets a
         // working, unrecorded shell. SSH logins are refused (they would be unattributable).
-        if (init.environ_map.get("SSH_CONNECTION") == null) try consoleFailOpen(init, &cfg);
+        if (init.environ_map.get("SSH_CONNECTION") == null) try consoleFailOpen(init, &cfg, cmd);
         return error.RecorderUnavailable;
     };
     defer _ = c.close(sock);
@@ -149,9 +149,11 @@ fn spawnPiped(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:
 
 /// Console fail-open (agent unreachable, SSH_CONNECTION unset): print the exact banner
 /// to stderr, hand the exec'd shell a clean, unblocked signal mask with default
-/// dispositions, and exec the real shell directly in login form — no relay, no raw mode
-/// (the terminal was never touched). This replaces the current process.
-fn consoleFailOpen(init: std.process.Init, cfg: *const config.Config) !noreturn {
+/// dispositions, and exec the real shell directly — no relay, no raw mode (the terminal
+/// was never touched). A `-c` command keeps its command (`shell -c <cmd>`, argv[0] is the
+/// shell's basename); otherwise the login form (`-basename`) is exec'd. This replaces the
+/// current process.
+fn consoleFailOpen(init: std.process.Init, cfg: *const config.Config, cmd: ?[]const u8) !noreturn {
     const banner = "WARNING: Armadillo Zero recorder unavailable; this session is NOT recorded\n";
     _ = c.write(2, banner, banner.len);
     // The signal mask was blocked just before connect; the exec'd shell must get the
@@ -162,8 +164,11 @@ fn consoleFailOpen(init: std.process.Init, cfg: *const config.Config) !noreturn 
     const arena = init.arena.allocator();
     const envp = try init.environ_map.createPosixBlock(arena, .{});
     const path = try arena.dupeSentinel(u8, cfg.shell, 0);
+    const base = try std.fmt.allocPrintSentinel(arena, "{s}", .{std.fs.path.basename(cfg.shell)}, 0);
     const login_argv = [_:null]?[*:0]const u8{try std.fmt.allocPrintSentinel(arena, "-{s}", .{std.fs.path.basename(cfg.shell)}, 0)};
-    _ = c.execve(path, &login_argv, envp.slice.ptr);
+    const cmd_argv = [_:null]?[*:0]const u8{ base, "-c", try arena.dupeSentinel(u8, cmd orelse "", 0) };
+    const argv: [*:null]const ?[*:0]const u8 = if (cmd != null) &cmd_argv else &login_argv;
+    _ = c.execve(path, argv, envp.slice.ptr);
     const msg = "armadillo-observer: cannot exec shell\n";
     _ = c.write(2, msg, msg.len);
     c._exit(127);
