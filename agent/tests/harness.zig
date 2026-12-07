@@ -463,6 +463,13 @@ pub const Observer = struct {
         return error.Timeout;
     }
 
+    /// `/dev/pts/<n>` of the observer's (outer) terminal, like `$SSH_TTY`; caller frees.
+    pub fn outerTtyPath(self: *Observer, gpa: Allocator) ![:0]u8 {
+        var n: c_uint = 0;
+        if (ioctl(self.master, std.c.T.IOCGPTN, &n) != 0) return error.PtsNumberFailed;
+        return std.fmt.allocPrintSentinel(gpa, "/dev/pts/{d}", .{n}, 0);
+    }
+
     /// TIOCSWINSZ on the master; the kernel sends SIGWINCH to the observer.
     pub fn resize(self: *Observer, cols: u16, rows: u16) !void {
         var ws: std.posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };

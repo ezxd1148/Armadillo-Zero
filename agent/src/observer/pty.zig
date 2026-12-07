@@ -63,6 +63,20 @@ pub fn restore(fd: posix.fd_t, t: posix.termios) void {
     posix.tcsetattr(fd, .NOW, t) catch {};
 }
 
+/// Exclusive mode on every tty among fds 0-2: while set, open() of that tty fails with EBUSY
+/// (without CAP_SYS_ADMIN), so the shell cannot reach the outer terminal behind the relay.
+pub fn lockOuter() !void {
+    for ([_]posix.fd_t{ 0, 1, 2 }) |fd| {
+        if (c.isatty(fd) == 1 and ioctl(fd, c.T.IOCEXCL) != 0) return error.TtyLockFailed;
+    }
+}
+
+pub fn unlockOuter() void {
+    for ([_]posix.fd_t{ 0, 1, 2 }) |fd| {
+        if (c.isatty(fd) == 1) _ = ioctl(fd, c.T.IOCNXCL);
+    }
+}
+
 extern "c" fn openpty(amaster: *c_int, aslave: *c_int, name: ?[*]u8, termp: ?*const posix.termios, winp: ?*const posix.winsize) c_int;
 
 fn testPty() ![2]c_int {
@@ -104,4 +118,21 @@ test "pty: makeRaw restores when readback fails or shows cooked mode" {
     try std.testing.expectEqual(before, try posix.tcgetattr(p[1]));
     try std.testing.expectError(error.RawModeIncomplete, makeRawWith(p[1], cookedReadback));
     try std.testing.expectEqual(before, try posix.tcgetattr(p[1]));
+}
+
+test "pty: TIOCEXCL blocks reopen until TIOCNXCL" {
+    const p = try testPty();
+    defer for (p) |fd| {
+        _ = c.close(fd);
+    };
+    var n: c_uint = 0;
+    try std.testing.expectEqual(@as(c_int, 0), ioctl(p[0], c.T.IOCGPTN, &n));
+    var buf: [32]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "/dev/pts/{d}", .{n}, 0);
+    try std.testing.expectEqual(@as(c_int, 0), ioctl(p[1], c.T.IOCEXCL));
+    try std.testing.expect(c.open(path, .{ .ACCMODE = .RDWR, .NOCTTY = true }) < 0);
+    try std.testing.expectEqual(@as(c_int, 0), ioctl(p[1], c.T.IOCNXCL));
+    const fd = c.open(path, .{ .ACCMODE = .RDWR, .NOCTTY = true });
+    try std.testing.expect(fd >= 0);
+    _ = c.close(fd);
 }

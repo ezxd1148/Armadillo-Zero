@@ -14,6 +14,7 @@ const linux = std.os.linux;
 const refused = "Armadillo Zero recorder unavailable; login refused\n";
 const disconnected = "Armadillo Zero recorder disconnected; ending session\n";
 const raw_failed = "armadillo-observer: cannot set terminal raw mode; login refused\n";
+const lock_failed = "armadillo-observer: cannot lock terminal; login refused\n";
 
 pub fn main(init: std.process.Init) u8 {
     // Printed here, after run()'s defers restored the terminal, so `\n` starts a new line.
@@ -65,6 +66,13 @@ fn run(init: std.process.Init) !u8 {
         return 1;
     } else null;
     defer if (saved) |t| pty.restore(0, t);
+    // The shell runs as the tty's owner and could write or read it directly ($SSH_TTY), unseen.
+    if (tty) pty.lockOuter() catch {
+        pty.unlockOuter();
+        _ = c.write(2, lock_failed, lock_failed.len);
+        return 1;
+    };
+    defer if (tty) pty.unlockOuter();
 
     const t0 = relay.monoMs();
     const ws: ?posix.winsize = if (tty) pty.getWinsize(0) else null;

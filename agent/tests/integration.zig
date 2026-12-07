@@ -311,6 +311,30 @@ test "observer_echoed_command_recorded" {
     try testing.expect(end.get("signal").? == .null);
 }
 
+test "observer_outer_tty_locked_during_session" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ag = try harness.Agent.start(testing.allocator, "obs-excl", &.{});
+    defer ag.stop();
+    var ob = try openSession(a, &ag);
+    defer ob.deinit();
+    const outer = try ob.outerTtyPath(a); // what $SSH_TTY names
+
+    try ob.expect("az$ ", 5000);
+    try ob.send(try std.fmt.allocPrint(a, "echo x >{s} && echo OPEN'ED' || echo BLOCK'ED'\r", .{outer}));
+    try ob.expect("BLOCKED", 5000);
+    try ob.send("exit 0\r");
+    try testing.expectEqual(@as(u8, 0), try ob.wait(5000));
+    try testing.expect(std.mem.indexOf(u8, ob.transcript.items, "OPENED") == null);
+
+    // Unlocked again once the session is over.
+    const fd = c.open(outer, .{ .ACCMODE = .RDWR, .NOCTTY = true });
+    try testing.expect(fd >= 0);
+    _ = c.close(fd);
+    try testing.expect(std.mem.indexOf(u8, try harness.decodedOutput(a, try ag.waitEnd(a)), "BLOCKED") != null);
+}
+
 test "observer_password_canary_never_recorded" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
