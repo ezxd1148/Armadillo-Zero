@@ -63,6 +63,9 @@ pub fn build(b: *std.Build) void {
     });
     it.root_module.addOptions("build_options", it_opts);
     const run_it = b.addRunArtifact(it);
+    // The binaries reach the test as untracked paths; make them cache inputs so a source change re-runs it.
+    run_it.addFileInput(observer_it.getEmittedBin());
+    run_it.addFileInput(agent.getEmittedBin());
     run_it.step.dependOn(&install_it.step);
     run_it.step.dependOn(b.getInstallStep());
     test_step.dependOn(&run_it.step);
