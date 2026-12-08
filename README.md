@@ -42,7 +42,9 @@ Only a command whose first word is exactly `sftp_server`, or a plain
 exec'd directly (no shell) and its contents are not recorded. On
 Debian/Ubuntu set `sftp_server = /usr/lib/openssh/sftp-server`.
 
-Tests: `cd agent && zig build test`. The integration tests put Unix sockets
+Tests: `cd agent && zig build test && zig build test -Doptimize=ReleaseSafe`.
+Run both: deployed binaries are ReleaseSafe, and some memory bugs only show up
+there (a libc termios overrun passed every Debug test). The integration tests put Unix sockets
 under `agent/.it/`, and a socket path must fit in 108 bytes, so check the
 repository out at a short enough path (deep checkouts fail with
 `NameTooLong`).
