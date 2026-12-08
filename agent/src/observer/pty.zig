@@ -4,7 +4,55 @@ const c = std.c;
 
 extern "c" fn forkpty(amaster: *c_int, name: ?[*]u8, termp: ?*const posix.termios, winp: ?*const posix.winsize) posix.pid_t;
 extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
-extern "c" fn cfmakeraw(t: *posix.termios) void;
+
+const linux = std.os.linux;
+
+// Zig 0.17.1's posix.termios is the kernel layout (44 bytes) but libc tcgetattr/tcsetattr/
+// cfmakeraw use glibc's 60-byte struct: calling them overruns the buffer. Talk to the kernel
+// directly (TCGETS/TCSETS use a 36-byte struct that fits).
+fn readAttr(fd: posix.fd_t, t: *posix.termios) !void {
+    while (true) switch (linux.errno(linux.tcgetattr(fd, t))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.TcgetattrFailed,
+    };
+}
+
+pub fn getattr(fd: posix.fd_t) !posix.termios {
+    var t: posix.termios = undefined;
+    try readAttr(fd, &t);
+    return t;
+}
+
+fn setattr(fd: posix.fd_t, t: posix.termios) !void {
+    while (true) switch (linux.errno(linux.tcsetattr(fd, .NOW, &t))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.TcsetattrFailed,
+    };
+}
+
+/// Same changes as glibc cfmakeraw.
+fn rawFlags(t: *posix.termios) void {
+    t.iflag.IGNBRK = false;
+    t.iflag.BRKINT = false;
+    t.iflag.PARMRK = false;
+    t.iflag.ISTRIP = false;
+    t.iflag.INLCR = false;
+    t.iflag.IGNCR = false;
+    t.iflag.ICRNL = false;
+    t.iflag.IXON = false;
+    t.oflag.OPOST = false;
+    t.lflag.ECHO = false;
+    t.lflag.ECHONL = false;
+    t.lflag.ICANON = false;
+    t.lflag.ISIG = false;
+    t.lflag.IEXTEN = false;
+    t.cflag.CSIZE = .CS8;
+    t.cflag.PARENB = false;
+    t.cc[@intFromEnum(posix.V.MIN)] = 1;
+    t.cc[@intFromEnum(posix.V.TIME)] = 0;
+}
 
 /// Forks `path` on a new PTY; the child gets an empty signal mask. The master is non-blocking.
 pub fn spawn(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8, ws: ?posix.winsize) !struct { pid: posix.pid_t, master: posix.fd_t } {
@@ -42,16 +90,16 @@ pub fn setWinsize(fd: posix.fd_t, ws: posix.winsize) void {
 /// Puts `fd` in raw mode; returns the previous settings for `restore`. On error the
 /// terminal is left as it was.
 pub fn makeRaw(fd: posix.fd_t) !posix.termios {
-    return makeRawWith(fd, posix.tcgetattr);
+    return makeRawWith(fd, getattr);
 }
 
 /// `readback` is only swapped out by tests, to fail the verify step on a real PTY.
-fn makeRawWith(fd: posix.fd_t, comptime readback: fn (posix.fd_t) posix.TermiosGetError!posix.termios) !posix.termios {
-    const old = try posix.tcgetattr(fd);
+fn makeRawWith(fd: posix.fd_t, comptime readback: fn (posix.fd_t) anyerror!posix.termios) !posix.termios {
+    const old = try getattr(fd);
     var raw = old;
-    cfmakeraw(&raw);
+    rawFlags(&raw);
     // TCSANOW keeps typeahead (TCSAFLUSH would discard it).
-    try posix.tcsetattr(fd, .NOW, raw);
+    try setattr(fd, raw);
     errdefer restore(fd, old);
     // tcsetattr succeeds if any change applied; confirm echo, line editing and signals are off.
     const now = try readback(fd);
@@ -60,7 +108,7 @@ fn makeRawWith(fd: posix.fd_t, comptime readback: fn (posix.fd_t) posix.TermiosG
 }
 
 pub fn restore(fd: posix.fd_t, t: posix.termios) void {
-    posix.tcsetattr(fd, .NOW, t) catch {};
+    setattr(fd, t) catch {};
 }
 
 /// Exclusive mode on every tty among fds 0-2: while set, open() of that tty fails with EBUSY
@@ -86,14 +134,27 @@ fn testPty() ![2]c_int {
     return .{ m, s };
 }
 
-fn failingReadback(_: posix.fd_t) posix.TermiosGetError!posix.termios {
+fn failingReadback(_: posix.fd_t) anyerror!posix.termios {
     return error.Unexpected;
 }
 
-fn cookedReadback(fd: posix.fd_t) posix.TermiosGetError!posix.termios {
-    var t = try posix.tcgetattr(fd);
+fn cookedReadback(fd: posix.fd_t) anyerror!posix.termios {
+    var t = try getattr(fd);
     t.lflag.ECHO = true;
     return t;
+}
+
+test "pty: getattr writes only within posix.termios" {
+    const p = try testPty();
+    defer for (p) |fd| {
+        _ = c.close(fd);
+    };
+    // glibc's struct termios is 60 bytes, Zig's 44: a libc tcgetattr into a Zig termios
+    // overruns the stack (crashed ReleaseSafe builds). The guard catches any overrun.
+    var buf: extern struct { t: posix.termios, guard: [16]u8 } = .{ .t = undefined, .guard = @splat(0xAA) };
+    try readAttr(p[1], &buf.t);
+    try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xAA)), &buf.guard);
+    try std.testing.expect(buf.t.lflag.ECHO);
 }
 
 test "pty: makeRaw sets raw mode" {
@@ -103,7 +164,7 @@ test "pty: makeRaw sets raw mode" {
     };
     const old = try makeRaw(p[1]);
     try std.testing.expect(old.lflag.ECHO);
-    const now = try posix.tcgetattr(p[1]);
+    const now = try getattr(p[1]);
     try std.testing.expect(!now.lflag.ECHO and !now.lflag.ICANON and !now.lflag.ISIG);
 }
 
@@ -112,12 +173,12 @@ test "pty: makeRaw restores when readback fails or shows cooked mode" {
     defer for (p) |fd| {
         _ = c.close(fd);
     };
-    const before = try posix.tcgetattr(p[1]);
+    const before = try getattr(p[1]);
     try std.testing.expect(before.lflag.ECHO and before.lflag.ICANON and before.lflag.ISIG);
     try std.testing.expectError(error.Unexpected, makeRawWith(p[1], failingReadback));
-    try std.testing.expectEqual(before, try posix.tcgetattr(p[1]));
+    try std.testing.expectEqual(before, try getattr(p[1]));
     try std.testing.expectError(error.RawModeIncomplete, makeRawWith(p[1], cookedReadback));
-    try std.testing.expectEqual(before, try posix.tcgetattr(p[1]));
+    try std.testing.expectEqual(before, try getattr(p[1]));
 }
 
 test "pty: TIOCEXCL blocks reopen until TIOCNXCL" {

@@ -42,7 +42,9 @@ Only a command whose first word is exactly `sftp_server`, or a plain
 exec'd directly (no shell) and its contents are not recorded. On
 Debian/Ubuntu set `sftp_server = /usr/lib/openssh/sftp-server`.
 
-Tests: `cd agent && zig build test`. The integration tests put Unix sockets
+Tests: `cd agent && zig build test && zig build test -Doptimize=ReleaseSafe`.
+Run both: deployed binaries are ReleaseSafe, and some memory bugs only show up
+there (a libc termios overrun passed every Debug test). The integration tests put Unix sockets
 under `agent/.it/`, and a socket path must fit in 108 bytes, so check the
 repository out at a short enough path (deep checkouts fail with
 `NameTooLong`).
@@ -57,7 +59,9 @@ repository out at a short enough path (deep checkouts fail with
 3. Secrets typed where they echo (e.g. `mysql -pPASSWORD`) are recorded;
    only hidden prompts are safe.
 4. Full-screen programs (`vim`, `top`) are recorded as raw screen output:
-   replayable, but noisy for a text summary.
+   replayable, but noisy for a text summary. Known issue: in the 2026-12-08 VM
+   run `vim` worked through the observer but `top` showed a blank screen (not
+   yet investigated).
 5. If the agent is down, any observer start **without `SSH_CONNECTION`**
    runs unrecorded (with a warning) so the admin is never locked out: console
    logins, but also `su -`, `sudo -i`, `machinectl shell`, and cron jobs

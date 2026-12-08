@@ -8,6 +8,13 @@ test {
     _ = harness;
 }
 
+/// Kernel TCGETS: Zig's posix.termios is too small for libc tcgetattr (see observer/pty.zig).
+fn pty_attr(fd: std.posix.fd_t) !std.posix.termios {
+    var t: std.posix.termios = undefined;
+    if (std.os.linux.errno(std.os.linux.tcgetattr(fd, &t)) != .SUCCESS) return error.TcgetattrFailed;
+    return t;
+}
+
 fn readOk(fd: std.posix.fd_t) !void {
     var buf: [3]u8 = undefined;
     var got: usize = 0;
@@ -617,7 +624,7 @@ test "observer_sigterm_ends_session_and_restores_terminal" {
     try testing.expect(c.kill(shell, @fromBackingInt(@intCast(0))) != 0);
     try expectHupEnd(try ag.waitEnd(a));
     // The master reports the slave's termios: raw mode was undone before exit.
-    try testing.expect((try std.posix.tcgetattr(ob.master)).lflag.ECHO);
+    try testing.expect((try pty_attr(ob.master)).lflag.ECHO);
 }
 
 test "observer_killed_observer_leaves_abnormal_end" {
