@@ -59,7 +59,9 @@ repository out at a short enough path (deep checkouts fail with
 3. Secrets typed where they echo (e.g. `mysql -pPASSWORD`) are recorded;
    only hidden prompts are safe.
 4. Full-screen programs (`vim`, `top`) are recorded as raw screen output:
-   replayable, but noisy for a text summary.
+   replayable, but noisy for a text summary. Known issue: in the 2026-12-08 VM
+   run `vim` worked through the observer but `top` showed a blank screen (not
+   yet investigated).
 5. If the agent is down, any observer start **without `SSH_CONNECTION`**
    runs unrecorded (with a warning) so the admin is never locked out: console
    logins, but also `su -`, `sudo -i`, `machinectl shell`, and cron jobs

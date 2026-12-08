@@ -37,3 +37,6 @@ expected result, and an empty **Result** column to fill in during the run.
 In 2b/2c a canary match = FAIL (password recorded); in 2d a detected canary
 = PASS (the detection pipeline works); in 2e `DECODE FAILED` + PASS = the
 check aborts on malformed records instead of masking the failure.
+
+Manual smoke (R4, 2026-12-08): `vim` edit/quit works through the observer;
+`top` shows a blank screen (known issue, not investigated); resize not checked.
